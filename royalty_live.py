@@ -1,10 +1,10 @@
 """
-gemini_live.py - Real-time full-duplex Gemini Live WebSocket bridge for ROYALTY.
+royalty_live.py - Real-time full-duplex ROYALTY Live WebSocket audio bridge.
 
-Streams continuous 16kHz PCM mic frames from the browser directly to Gemini Live
-(`gemini-3.1-flash-live-preview`), receives continuous 24kHz PCM native audio +
-real-time input/output transcriptions + instant user barge-in (`interrupted`),
-and executes ROYALTY tools asynchronously with full confirmation guardrails.
+Streams continuous 16kHz PCM mic frames from the browser to the native audio live
+session (`gemini-3.1-flash-live-preview`), receives continuous 24kHz PCM audio +
+real-time transcriptions + instant barge-in (`interrupted`), and executes ROYALTY
+tools asynchronously with strict truth & confirmation guardrails.
 """
 import os
 import re
@@ -40,7 +40,7 @@ _EDGE_TO_GEMINI_VOICE = {
 
 
 def resolve_live_voice(cfg: dict) -> str:
-    """Resolve the Gemini Live studio voice name from saved settings."""
+    """Resolve the ROYALTY Live studio voice name from saved settings."""
     v = str((cfg or {}).get("live_voice_name") or "").strip()
     if v in LIVE_VOICES:
         return v
@@ -48,11 +48,26 @@ def resolve_live_voice(cfg: dict) -> str:
     return _EDGE_TO_GEMINI_VOICE.get(edge_v, "Charon")
 
 
+_LIVE_SKIP_TOOLS = {"search_jobs"}
+_CLIENT_CACHE = {"key": "", "client": None}
+
+
+def _get_live_client(api_key: str):
+    if _CLIENT_CACHE["client"] is not None and _CLIENT_CACHE["key"] == api_key:
+        return _CLIENT_CACHE["client"]
+    cli = genai.Client(api_key=api_key)
+    _CLIENT_CACHE["key"] = api_key
+    _CLIENT_CACHE["client"] = cli
+    return cli
+
+
 def gemini_tool_declarations():
-    """Convert ROYALTY's compact tool specs to Google GenAI FunctionDeclarations."""
+    """Convert ROYALTY's compact tool specs to streamlined Live FunctionDeclarations."""
     decls = []
     for t in main.LIVE_TOOLS:
         fn = t.get("function") or {}
+        if fn.get("name") in _LIVE_SKIP_TOOLS:
+            continue
         params = dict(fn.get("parameters") or {"type": "object", "properties": {}})
         if not params.get("properties"):
             params = {"type": "object", "properties": {}}
@@ -68,6 +83,9 @@ def _build_live_config(cfg: dict) -> types.LiveConnectConfig:
     vname = resolve_live_voice(cfg)
     return types.LiveConnectConfig(
         response_modalities=["AUDIO"],
+        temperature=0.35,
+        max_output_tokens=450,
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=vname)
@@ -78,10 +96,10 @@ def _build_live_config(cfg: dict) -> types.LiveConnectConfig:
         input_audio_transcription=types.AudioTranscriptionConfig(),
         realtime_input_config=types.RealtimeInputConfig(
             automatic_activity_detection=types.AutomaticActivityDetection(
-                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
                 end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
-                silence_duration_ms=520,
-                prefix_padding_ms=180,
+                silence_duration_ms=340,
+                prefix_padding_ms=140,
             ),
             activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
         ),
@@ -164,27 +182,33 @@ async def handle_gemini_live_ws(
 
     vname = resolve_live_voice(cfg)
     live_cfg = _build_live_config(cfg)
-    client = genai.Client(api_key=api_key)
+    client = _get_live_client(api_key)
+    skip_remote_greeting = bool(init_msg.get("skip_remote_greeting", False))
 
     try:
         async with client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=live_cfg) as session:
-            # Seed last few conversation turns silently so Live remembers ongoing chat context
+            # Seed recent conversation turns silently
             seed_turns = []
-            for m in (conv.get("messages") or [])[-8:]:
+            hist_limit = 4 if skip_remote_greeting else 8
+            for m in (conv.get("messages") or [])[-hist_limit:]:
                 role = "user" if m.get("role") == "user" else "model"
-                txt = (m.get("content") or "").strip()[:500]
+                txt = (m.get("content") or "").strip()[:350]
                 if txt:
                     seed_turns.append(types.Content(role=role, parts=[types.Part(text=txt)]))
-            seed_turns.append(types.Content(
-                role="user",
-                parts=[types.Part(text="[Session Start] Speak your single opening greeting aloud right now: I am at your command, my king. What can I do for you?")],
-            ))
-            await session.send_client_content(turns=seed_turns, turn_complete=True)
+            if not skip_remote_greeting:
+                seed_turns.append(types.Content(
+                    role="user",
+                    parts=[types.Part(text="[Session Start] Speak your single opening greeting aloud right now: I am at your command, my king. What can I do for you?")],
+                ))
+                await session.send_client_content(turns=seed_turns, turn_complete=True)
+            elif seed_turns:
+                await session.send_client_content(turns=seed_turns, turn_complete=False)
+
             await websocket.send_json({"type": "ready", "model": GEMINI_LIVE_MODEL, "voice": vname})
 
             stop_ev = asyncio.Event()
             state = {
-                "phase": "greeting",  # "greeting" until greeting finishes or user speaks
+                "phase": "active" if skip_remote_greeting else "greeting",
                 "user_buf": "",
                 "user_committed": False,
                 "asst_buf": "",
@@ -196,6 +220,7 @@ async def handle_gemini_live_ws(
                 if state["phase"] != "greeting" and not state["user_committed"] and state["user_buf"].strip():
                     u_txt = voice._fix_mojibake(state["user_buf"]).strip()
                     state["user_committed"] = True
+                    state["turn_t0"] = time.time()  # Measure response generation time from commit, not user speech start
                     await websocket.send_json({"type": "user_commit", "text": u_txt})
                     if re.match(r"^(stop live|end live|exit live|stop listening|bye royalty)\.?$", u_txt, flags=re.IGNORECASE):
                         await websocket.send_json({"type": "control", "action": "stop_live"})
@@ -322,7 +347,7 @@ async def handle_gemini_live_ws(
                                         asst_msg = {
                                             "role": "assistant",
                                             "content": a_txt or "Done.",
-                                            "provider": "gemini-live",
+                                            "provider": "royalty-live",
                                             "model": GEMINI_LIVE_MODEL,
                                             "elapsed_s": elapsed,
                                             "tools": tools_log,

@@ -95,6 +95,14 @@ window.RoyaltyGraphics = (() => {
       this.nextMeteorAt = 1.4;
 
       this.terrainCache = null;
+      this.sceneCaches = {};
+      this.glowSprites = {
+        gold: this._makeGlowSprite('255,222,148'),
+        emerald: this._makeGlowSprite('148,242,182'),
+        aqua: this._makeGlowSprite('128,228,255'),
+        warm: this._makeGlowSprite('176,128,44'),
+        teal: this._makeGlowSprite('14,122,158'),
+      };
 
       window.addEventListener('resize', () => this.resize());
       window.addEventListener('mousemove', e => {
@@ -335,241 +343,451 @@ window.RoyaltyGraphics = (() => {
       this.rafId = requestAnimationFrame(tick);
     }
 
-    _drawNatureScene(ctx, w, h, t, dt) {
-      const sky = ctx.createLinearGradient(0, 0, w * 0.25, h);
-      if (this.light) {
-        sky.addColorStop(0, '#EDF5EE');
-        sky.addColorStop(0.48, '#DCEBDF');
-        sky.addColorStop(1, '#C5DEC9');
-      } else {
-        sky.addColorStop(0, '#04120B');
-        sky.addColorStop(0.45, '#071D13');
-        sky.addColorStop(0.82, '#0A2518');
-        sky.addColorStop(1, '#030B07');
-      }
-      ctx.fillStyle = sky;
-      ctx.fillRect(0, 0, w, h);
+    _makeGlowSprite(rgb) {
+      const s = 32;
+      const c = document.createElement('canvas');
+      c.width = s; c.height = s;
+      const ctx = c.getContext('2d');
+      const g = ctx.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+      g.addColorStop(0, `rgba(${rgb}, 1)`);
+      g.addColorStop(0.24, `rgba(${rgb}, 0.55)`);
+      g.addColorStop(0.65, `rgba(${rgb}, 0.14)`);
+      g.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, s, s);
+      return c;
+    }
 
-      // Diagonal drifting canopy light beams
+    _getSceneTex(name) {
+      const key = `${name}_${this.light ? 'L' : 'D'}`;
+      if (this.sceneCaches[key]) return this.sceneCaches[key];
+      let tex = null;
+      if (name === 'nature') tex = this._buildNatureSceneCache(this.light);
+      else if (name === 'ocean') tex = this._buildOceanSceneCache(this.light);
+      else if (name === 'royal') tex = this._buildRoyalSceneCache(this.light);
+      else if (name === 'cosmic_light') tex = this._buildCosmicLightCache();
+      if (tex) this.sceneCaches[key] = tex;
+      return tex;
+    }
+
+    _buildNatureSceneCache(isLight) {
+      const W = 800, H = 480;
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      const ctx = c.getContext('2d');
+      const img = ctx.createImageData(W, H);
+      const d = img.data;
+
+      // Pixel-by-pixel volumetric rainforest canopy light + aerial mountain valley haze
+      for (let y = 0; y < H; y++) {
+        const ny = y / H;
+        for (let x = 0; x < W; x++) {
+          const nx = x / W;
+          const sunSpot = Math.exp(-((nx - 0.72) ** 2 * 3.8 + (ny - 0.14) ** 2 * 6.5));
+          const warp = fbm(nx * 3.4 + 1.2, ny * 3.1 + 0.8, 3);
+          const canopyCloud = fbm(nx * 5.2 + warp * 1.1, ny * 4.4 - warp * 0.8, 4);
+          const beamRay = Math.pow(Math.max(0, 1 - Math.abs(fbm((nx - ny * 0.35) * 9.5 + 2.1, ny * 2.2, 3) * 2 - 1)), 2.2);
+          const fogBand = Math.exp(-((ny - 0.64) ** 2) * 18.0) * (0.45 + 0.55 * canopyCloud);
+
+          let r, g, b;
+          if (isLight) {
+            r = 228 - ny * 44 + sunSpot * 26 + beamRay * 18 + fogBand * 16;
+            g = 240 - ny * 28 + sunSpot * 20 + beamRay * 20 + fogBand * 18;
+            b = 226 - ny * 38 + sunSpot * 6 + beamRay * 10 + fogBand * 14;
+          } else {
+            const lift = sunSpot * 0.45 + beamRay * (1 - ny * 0.7) * 0.28 + canopyCloud * 0.22;
+            r = 4 + lift * 22 + fogBand * 24;
+            g = 14 + lift * 52 + fogBand * 44;
+            b = 10 + lift * 36 + fogBand * 30;
+          }
+          const idx = (y * W + x) * 4;
+          d[idx] = Math.max(0, Math.min(255, r));
+          d[idx + 1] = Math.max(0, Math.min(255, g));
+          d[idx + 2] = Math.max(0, Math.min(255, b));
+          d[idx + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+
+      // 4 receding alpine ridges with atmospheric perspective + detailed conifer silhouettes
+      const layers = isLight
+        ? [
+            { seed: 3.1, baseY: 0.56, amp: 0.16, pineDensity: 0, fill0: 'rgba(136,168,144,0.68)', fill1: 'rgba(186,208,190,0.92)', rim: 'rgba(255,244,210,0.45)' },
+            { seed: 7.9, baseY: 0.67, amp: 0.14, pineDensity: 0.45, fill0: 'rgba(84,122,94,0.84)', fill1: 'rgba(116,154,124,0.96)', rim: 'rgba(235,240,200,0.32)' },
+            { seed: 13.7, baseY: 0.77, amp: 0.11, pineDensity: 0.9, fill0: 'rgba(42,76,54,0.94)', fill1: 'rgba(58,96,68,0.98)', rim: 'rgba(185,222,188,0.22)' },
+            { seed: 19.4, baseY: 0.88, amp: 0.08, pineDensity: 1.35, fill0: 'rgba(18,38,26,0.98)', fill1: 'rgba(12,26,18,1)', rim: 'rgba(124,212,160,0.18)' },
+          ]
+        : [
+            { seed: 3.1, baseY: 0.55, amp: 0.16, pineDensity: 0, fill0: 'rgba(14,42,29,0.75)', fill1: 'rgba(7,24,17,0.92)', rim: 'rgba(148,228,184,0.18)' },
+            { seed: 7.9, baseY: 0.66, amp: 0.14, pineDensity: 0.45, fill0: 'rgba(10,32,22,0.88)', fill1: 'rgba(5,19,13,0.96)', rim: 'rgba(136,216,170,0.20)' },
+            { seed: 13.7, baseY: 0.77, amp: 0.11, pineDensity: 0.9, fill0: 'rgba(6,21,15,0.96)', fill1: 'rgba(3,12,8,0.99)', rim: 'rgba(124,212,160,0.22)' },
+            { seed: 19.4, baseY: 0.88, amp: 0.075, pineDensity: 1.35, fill0: 'rgba(3,11,8,0.99)', fill1: 'rgba(2,7,5,1)', rim: 'rgba(124,212,160,0.14)' },
+          ];
+
+      layers.forEach(L => {
+        const pts = [];
+        for (let i = 0; i <= 260; i++) {
+          const u = i / 260;
+          const rNoise = fbm(u * 3.8 + L.seed, L.seed * 0.6, 4);
+          const peak = 1 - Math.abs(fbm(u * 7.6 + L.seed * 1.4, 1.3, 3) * 2 - 1);
+          const pineJitter = L.pineDensity > 0
+            ? (hash2(i * 1.7, L.seed) > 0.35 ? (0.014 + hash2(i * 3.1, L.seed * 2) * 0.026) * L.pineDensity : 0)
+            : 0;
+          const y = H * (L.baseY - (rNoise * 0.6 + peak * 0.4 - 0.35) * L.amp - pineJitter);
+          pts.push([u * W, Math.max(20, Math.min(H - 2, y))]);
+        }
+        ctx.beginPath();
+        ctx.moveTo(0, H);
+        pts.forEach(([px, py]) => ctx.lineTo(px, py));
+        ctx.lineTo(W, H);
+        ctx.closePath();
+        const lg = ctx.createLinearGradient(0, H * (L.baseY - L.amp), 0, H);
+        lg.addColorStop(0, L.fill0);
+        lg.addColorStop(1, L.fill1);
+        ctx.fillStyle = lg;
+        ctx.fill();
+
+        // Atmospheric crest light rim
+        ctx.beginPath();
+        pts.forEach(([px, py], idx) => (idx === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
+        ctx.strokeStyle = L.rim;
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+
+        // Soft valley mist wash at bottom of distant ridge
+        if (L.pineDensity < 1) {
+          const mg = ctx.createLinearGradient(0, H * (L.baseY - 0.02), 0, H * (L.baseY + 0.14));
+          mg.addColorStop(0, 'rgba(0,0,0,0)');
+          mg.addColorStop(0.5, isLight ? 'rgba(232,242,232,0.34)' : 'rgba(62,118,88,0.16)');
+          mg.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = mg;
+          ctx.fillRect(0, H * (L.baseY - 0.02), W, H * 0.16);
+        }
+      });
+
+      return c;
+    }
+
+    _buildOceanSceneCache(isLight) {
+      const W = 760, H = 450;
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      const ctx = c.getContext('2d');
+      const img = ctx.createImageData(W, H);
+      const d = img.data;
+
+      // Pixel-by-pixel optical underwater caustic mesh + deep depth gradient
+      for (let y = 0; y < H; y++) {
+        const ny = y / H;
+        for (let x = 0; x < W; x++) {
+          const nx = x / W;
+          const surfGlow = Math.exp(-((nx - 0.56) ** 2 * 3.2 + ny ** 2 * 4.5));
+          const warp = fbm(nx * 4.2 + 0.9, ny * 3.8 + 1.7, 3);
+          // Genuine dual-noise ridged optical water caustics strongest in upper 65%
+          const f1 = fbm(nx * 8.4 + warp * 1.4, ny * 6.5 + 0.4, 4);
+          const f2 = fbm(nx * 8.4 - warp * 1.1 + 3.7, ny * 6.5 + 2.1, 4);
+          const caustic = Math.pow(Math.max(0, 1 - Math.abs(f1 - f2) * 5.2), 2.4) * Math.max(0.08, 1 - ny * 1.18);
+          const depthNoise = fbm(nx * 3.1, ny * 3.1, 3);
+
+          let r, g, b;
+          if (isLight) {
+            r = 224 - ny * 98 + surfGlow * 32 + caustic * 62 + depthNoise * 12;
+            g = 244 - ny * 64 + surfGlow * 22 + caustic * 78 + depthNoise * 14;
+            b = 250 - ny * 38 + surfGlow * 14 + caustic * 64 + depthNoise * 10;
+          } else {
+            r = 3 + ny * 2 + surfGlow * 24 + caustic * 44 + depthNoise * 6;
+            g = 24 - ny * 16 + surfGlow * 76 + caustic * 124 + depthNoise * 14;
+            b = 46 - ny * 26 + surfGlow * 112 + caustic * 155 + depthNoise * 22;
+          }
+          const idx = (y * W + x) * 4;
+          d[idx] = Math.max(0, Math.min(255, r));
+          d[idx + 1] = Math.max(0, Math.min(255, g));
+          d[idx + 2] = Math.max(0, Math.min(255, b));
+          d[idx + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+
+      // Textured volcanic underwater trench / seabed ridges along the horizon floor
+      const ridges = isLight
+        ? [
+            { seed: 4.1, baseY: 0.78, amp: 0.14, col0: 'rgba(64,132,158,0.52)', col1: 'rgba(42,108,136,0.82)', rim: 'rgba(205,244,255,0.45)' },
+            { seed: 11.4, baseY: 0.87, amp: 0.11, col0: 'rgba(24,84,112,0.82)', col1: 'rgba(14,56,78,0.96)', rim: 'rgba(130,224,248,0.34)' },
+          ]
+        : [
+            { seed: 4.1, baseY: 0.76, amp: 0.15, col0: 'rgba(8,40,62,0.72)', col1: 'rgba(3,18,32,0.94)', rim: 'rgba(104,200,232,0.28)' },
+            { seed: 11.4, baseY: 0.87, amp: 0.11, col0: 'rgba(4,20,34,0.92)', col1: 'rgba(2,8,15,1)', rim: 'rgba(128,226,255,0.22)' },
+          ];
+      ridges.forEach(L => {
+        const pts = [];
+        for (let i = 0; i <= 220; i++) {
+          const u = i / 220;
+          const roll = fbm(u * 4.5 + L.seed, L.seed, 4);
+          const jag = 1 - Math.abs(fbm(u * 10.2 + L.seed * 1.7, 0.9, 3) * 2 - 1);
+          const y = H * (L.baseY - (roll * 0.55 + jag * 0.45 - 0.35) * L.amp);
+          pts.push([u * W, Math.max(40, Math.min(H - 2, y))]);
+        }
+        ctx.beginPath();
+        ctx.moveTo(0, H);
+        pts.forEach(([px, py]) => ctx.lineTo(px, py));
+        ctx.lineTo(W, H);
+        ctx.closePath();
+        const sg = ctx.createLinearGradient(0, H * (L.baseY - L.amp), 0, H);
+        sg.addColorStop(0, L.col0);
+        sg.addColorStop(1, L.col1);
+        ctx.fillStyle = sg;
+        ctx.fill();
+
+        ctx.beginPath();
+        pts.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
+        ctx.strokeStyle = L.rim;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      });
+
+      return c;
+    }
+
+    _buildRoyalSceneCache(isLight) {
+      const W = 760, H = 450;
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      const ctx = c.getContext('2d');
+      const img = ctx.createImageData(W, H);
+      const d = img.data;
+
+      // Pixel-by-pixel Nero Marquina obsidian / Calacatta silk marble with molten 24k gold Kintsugi veins
+      for (let y = 0; y < H; y++) {
+        const ny = y / H;
+        for (let x = 0; x < W; x++) {
+          const nx = x / W;
+          const halo = Math.exp(-((nx - 0.56) ** 2 * 2.6 + (ny - 0.36) ** 2 * 3.4));
+          const warp = fbm(nx * 3.1 + 2.4, ny * 3.1 + 0.7, 4);
+          const veinBase = Math.sin((nx * 2.6 + ny * 1.4 + warp * 3.2) * Math.PI);
+          const goldVein = Math.exp(-Math.abs(veinBase) * 26.0) * (0.45 + 0.55 * fbm(nx * 11, ny * 11, 2));
+          const subVein = Math.exp(-Math.abs(fbm(nx * 6.5 - warp * 1.3, ny * 5.8 + 1.1, 4) * 2 - 1) * 18.0) * 0.45;
+          const stoneGrain = (fbm(nx * 12, ny * 12, 3) - 0.5) * 0.14;
+
+          let r, g, b;
+          if (isLight) {
+            // Alabaster Travertine & Champagne Gold Marble
+            const base = 242 - Math.abs(nx - 0.5) * 18 - ny * 14 + halo * 12 + stoneGrain * 34;
+            r = base + goldVein * 28 - subVein * 14;
+            g = base - 6 + goldVein * 12 - subVein * 18;
+            b = base - 20 - goldVein * 42 - subVein * 22;
+          } else {
+            // Obsidian Marble & Molten 24k Kintsugi Veins
+            const base = 8 + halo * 16 + stoneGrain * 26;
+            r = base * 1.05 + goldVein * 195 + subVein * 58;
+            g = base * 0.92 + goldVein * 148 + subVein * 42;
+            b = base * 0.98 + goldVein * 68 + subVein * 24;
+          }
+          const idx = (y * W + x) * 4;
+          d[idx] = Math.max(0, Math.min(255, r));
+          d[idx + 1] = Math.max(0, Math.min(255, g));
+          d[idx + 2] = Math.max(0, Math.min(255, b));
+          d[idx + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      return c;
+    }
+
+    _buildCosmicLightCache() {
+      const W = 760, H = 450;
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      const ctx = c.getContext('2d');
+      const img = ctx.createImageData(W, H);
+      const d = img.data;
+      for (let y = 0; y < H; y++) {
+        const ny = y / H;
+        for (let x = 0; x < W; x++) {
+          const nx = x / W;
+          const sun = Math.exp(-((nx - 0.72) ** 2 * 3.8 + (ny - 0.22) ** 2 * 5.2));
+          const cloud = Math.max(0, fbm(nx * 4.5 + 1.1, ny * 3.6 + 2.3, 4) - 0.42) * 1.6;
+          const idx = (y * W + x) * 4;
+          d[idx] = Math.min(255, 246 - ny * 24 + sun * 18 + cloud * 10);
+          d[idx + 1] = Math.min(255, 241 - ny * 30 + sun * 12 + cloud * 9);
+          d[idx + 2] = Math.min(255, 232 - ny * 36 + cloud * 8);
+          d[idx + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      // 3 layered sunlit alpine ridges
+      [
+        { seed: 2.3, baseY: 0.66, amp: 0.14, col0: 'rgba(196,184,166,0.58)', col1: 'rgba(218,208,194,0.88)', rim: 'rgba(255,244,218,0.65)' },
+        { seed: 8.7, baseY: 0.77, amp: 0.12, col0: 'rgba(164,150,128,0.74)', col1: 'rgba(194,182,164,0.95)', rim: 'rgba(255,235,190,0.45)' },
+        { seed: 14.2, baseY: 0.88, amp: 0.09, col0: 'rgba(128,114,94,0.88)', col1: 'rgba(154,140,118,0.98)', rim: 'rgba(242,208,142,0.38)' },
+      ].forEach(L => {
+        const pts = [];
+        for (let i = 0; i <= 200; i++) {
+          const u = i / 200;
+          const roll = fbm(u * 3.8 + L.seed, L.seed * 0.5, 4);
+          const peak = 1 - Math.abs(fbm(u * 7.2 + L.seed * 1.4, 0.7, 3) * 2 - 1);
+          pts.push([u * W, H * (L.baseY - (roll * 0.55 + peak * 0.45 - 0.36) * L.amp)]);
+        }
+        ctx.beginPath();
+        ctx.moveTo(0, H);
+        pts.forEach(([px, py]) => ctx.lineTo(px, py));
+        ctx.lineTo(W, H);
+        ctx.closePath();
+        const lg = ctx.createLinearGradient(0, H * (L.baseY - L.amp), 0, H);
+        lg.addColorStop(0, L.col0);
+        lg.addColorStop(1, L.col1);
+        ctx.fillStyle = lg;
+        ctx.fill();
+        ctx.beginPath();
+        pts.forEach(([px, py], idx) => (idx === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
+        ctx.strokeStyle = L.rim;
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+      });
+      return c;
+    }
+
+    _drawGlowMotes(ctx, w, h, t, dt, spriteKey, alphaScale = 0.55, driftMode = 'float') {
+      const sprite = this.glowSprites[spriteKey] || this.glowSprites.gold;
+      ctx.save();
+      if (!this.light) ctx.globalCompositeOperation = 'screen';
+      for (const m of this.motes) {
+        if (!this.staticMode) {
+          const vx = driftMode === 'bubble' ? Math.sin(t + m.ph) * 0.002 : m.vx * 1.15;
+          const vy = driftMode === 'bubble' ? m.vy * 1.25 : m.vy;
+          m.x = ((m.x + vx * dt * this.speedCur) % 1 + 1) % 1;
+          m.y = ((m.y + vy * dt * this.speedCur) % 1 + 1) % 1;
+        }
+        const mx = m.x * w + this.mxSmooth * 22 * m.depth;
+        const my = m.y * h + this.mySmooth * 14 * m.depth;
+        const tw = 0.28 + 0.72 * (0.5 + 0.5 * Math.sin(t * 1.55 + m.ph));
+        const sz = (6 + m.r * 5.2) * (0.85 + tw * 0.35);
+        ctx.globalAlpha = Math.min(0.95, tw * alphaScale * this.brightCur);
+        ctx.drawImage(sprite, mx - sz * 0.5, my - sz * 0.5, sz, sz);
+      }
+      ctx.restore();
+    }
+
+    _drawNatureScene(ctx, w, h, t, dt) {
+      const bgTex = this._getSceneTex('nature');
+      if (bgTex) {
+        const px = -w * 0.03 + this.mxSmooth * 12;
+        const py = -h * 0.02 + this.mySmooth * 8;
+        ctx.drawImage(bgTex, px, py, w * 1.06, h * 1.05);
+      }
+
+      // Soft volumetric sunlight / moonlight shafts drifting cleanly across the canopy
       ctx.save();
       ctx.globalCompositeOperation = this.light ? 'soft-light' : 'screen';
-      for (let i = 0; i < 4; i++) {
-        const bx = w * (0.14 + i * 0.24) + Math.sin(t * 0.18 + i * 1.7) * 42 + this.mxSmooth * (8 + i * 3);
-        const beamGrad = ctx.createLinearGradient(bx, 0, bx + w * 0.18, h * 0.92);
+      for (let i = 0; i < 3; i++) {
+        const bx = w * (0.28 + i * 0.24) + Math.sin(t * 0.14 + i * 1.9) * 36 + this.mxSmooth * (10 + i * 4);
+        const rayG = ctx.createLinearGradient(bx, 0, bx + w * 0.12, h * 0.85);
         if (this.light) {
-          beamGrad.addColorStop(0, 'rgba(255, 245, 200, 0.42)');
-          beamGrad.addColorStop(0.55, 'rgba(182, 224, 178, 0.16)');
-          beamGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+          rayG.addColorStop(0, 'rgba(255, 244, 198, 0.32)');
+          rayG.addColorStop(0.65, 'rgba(220, 240, 208, 0.08)');
+          rayG.addColorStop(1, 'rgba(255, 255, 255, 0)');
         } else {
-          beamGrad.addColorStop(0, 'rgba(124, 212, 160, 0.14)');
-          beamGrad.addColorStop(0.55, 'rgba(72, 165, 118, 0.06)');
-          beamGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          rayG.addColorStop(0, 'rgba(138, 224, 174, 0.11)');
+          rayG.addColorStop(0.6, 'rgba(72, 168, 122, 0.04)');
+          rayG.addColorStop(1, 'rgba(0, 0, 0, 0)');
         }
-        ctx.fillStyle = beamGrad;
+        ctx.fillStyle = rayG;
         ctx.beginPath();
-        ctx.moveTo(bx - w * 0.05, 0);
-        ctx.lineTo(bx + w * 0.09, 0);
-        ctx.lineTo(bx + w * 0.28, h);
-        ctx.lineTo(bx + w * 0.04, h);
+        ctx.moveTo(bx - w * 0.04, 0);
+        ctx.lineTo(bx + w * 0.08, 0);
+        ctx.lineTo(bx + w * 0.24, h * 0.92);
+        ctx.lineTo(bx + w * 0.02, h * 0.92);
         ctx.closePath();
         ctx.fill();
       }
       ctx.restore();
 
-      // Layered misty forest ridges
-      const ridgePalette = this.light
-        ? ['rgba(124, 162, 134, 0.46)', 'rgba(84, 128, 96, 0.62)', 'rgba(48, 92, 62, 0.78)']
-        : ['rgba(13, 46, 30, 0.72)', 'rgba(9, 34, 22, 0.88)', 'rgba(4, 18, 11, 0.98)'];
-      ridgePalette.forEach((col, li) => {
-        ctx.beginPath();
-        const baseY = h * (0.68 + li * 0.085);
-        const amp = h * (0.075 - li * 0.012);
-        const spd = (li + 1) * 0.08;
-        ctx.moveTo(0, h);
-        for (let i = 0; i <= 48; i++) {
-          const u = i / 48;
-          const hill = Math.sin(u * 5.2 + li * 1.9 + t * spd) * 0.55
-            + Math.cos(u * 11.4 + li * 3.1 - t * spd * 0.5) * 0.28
-            + (li === 2 ? Math.sin(u * 42) * 0.14 : 0);
-          const y = baseY - hill * amp + this.mySmooth * (3 + li * 2);
-          ctx.lineTo(u * w, y);
-        }
-        ctx.lineTo(w, h);
-        ctx.closePath();
-        ctx.fillStyle = col;
-        ctx.fill();
-      });
-
-      // Flowing emerald valley mist
+      // Flowing mountain mist banks between the pine ridges
       if (this.mistTex) {
         ctx.save();
         ctx.globalCompositeOperation = this.light ? 'soft-light' : 'screen';
-        ctx.globalAlpha = this.light ? 0.36 : 0.24;
+        ctx.globalAlpha = this.light ? 0.38 : 0.28;
         const mw = Math.max(w, 640);
-        const drift = (((t * 16) % mw) + mw) % mw;
-        ctx.drawImage(this.mistTex, -drift, h * 0.72, mw, h * 0.18);
-        ctx.drawImage(this.mistTex, mw - drift, h * 0.72, mw, h * 0.18);
+        const drift = (((t * 14) % mw) + mw) % mw;
+        ctx.drawImage(this.mistTex, -drift, h * 0.64, mw, h * 0.22);
+        ctx.drawImage(this.mistTex, mw - drift, h * 0.64, mw, h * 0.22);
         ctx.restore();
       }
 
-      // Drifting forest fireflies / golden pollen + leaves
-      ctx.save();
-      if (!this.light) ctx.globalCompositeOperation = 'screen';
-      for (const m of this.motes) {
-        if (!this.staticMode) {
-          m.x = ((m.x + m.vx * 1.3 * dt * this.speedCur) % 1 + 1) % 1;
-          m.y = ((m.y + m.vy * 0.85 * dt * this.speedCur) % 1 + 1) % 1;
-        }
-        const mx = m.x * w + Math.sin(t * 0.9 + m.ph) * 14 + this.mxSmooth * 18 * m.depth;
-        const my = m.y * h + this.mySmooth * 12 * m.depth;
-        const tw = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(t * 1.9 + m.ph));
-        ctx.fillStyle = this.light
-          ? `rgba(176, 134, 42, ${(tw * 0.42).toFixed(3)})`
-          : `rgba(148, 240, 178, ${(tw * 0.58 * this.brightCur).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(mx, my, m.r * (this.light ? 1.1 : 1.35), 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
+      this._drawGlowMotes(ctx, w, h, t, dt, this.light ? 'warm' : 'emerald', this.light ? 0.44 : 0.62);
     }
 
     _drawOceanScene(ctx, w, h, t, dt) {
-      const bg = ctx.createLinearGradient(0, 0, 0, h);
-      if (this.light) {
-        bg.addColorStop(0, '#EDF7FA');
-        bg.addColorStop(0.45, '#D7EDF5');
-        bg.addColorStop(1, '#BBE0EC');
-      } else {
-        bg.addColorStop(0, '#020B16');
-        bg.addColorStop(0.45, '#05192B');
-        bg.addColorStop(0.82, '#072238');
-        bg.addColorStop(1, '#020810');
+      const bgTex = this._getSceneTex('ocean');
+      if (bgTex) {
+        const px = -w * 0.03 + this.mxSmooth * 12;
+        const py = -h * 0.02 + this.mySmooth * 8;
+        ctx.drawImage(bgTex, px, py, w * 1.06, h * 1.05);
       }
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, w, h);
 
-      // Undulating oceanic caustic curtains
+      // Volumetric sunlight rays slicing downward through water
       ctx.save();
       ctx.globalCompositeOperation = this.light ? 'soft-light' : 'screen';
-      for (let c = 0; c < 4; c++) {
+      for (let i = 0; i < 4; i++) {
+        const rx = w * (0.18 + i * 0.21) + Math.sin(t * 0.22 + i * 1.6) * 28 + this.mxSmooth * 10;
+        const rg = ctx.createLinearGradient(rx, 0, rx + 30, h * 0.85);
+        rg.addColorStop(0, this.light ? 'rgba(255,255,255,0.28)' : 'rgba(130, 228, 255, 0.14)');
+        rg.addColorStop(0.65, this.light ? 'rgba(120,210,235,0.08)' : 'rgba(56, 168, 210, 0.04)');
+        rg.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = rg;
         ctx.beginPath();
-        const baseY = h * (0.22 + c * 0.14);
-        ctx.moveTo(0, baseY);
-        for (let i = 0; i <= 40; i++) {
-          const u = i / 40;
-          const y = baseY + Math.sin(u * 6.5 + t * (0.42 + c * 0.08) + c * 1.4) * (24 + c * 6) + this.mySmooth * 8;
-          ctx.lineTo(u * w, y);
-        }
-        ctx.strokeStyle = this.light
-          ? `rgba(14, 130, 165, ${(0.18 - c * 0.025).toFixed(3)})`
-          : `rgba(104, 200, 232, ${(0.20 - c * 0.03).toFixed(3)})`;
-        ctx.lineWidth = 22 - c * 3;
-        ctx.stroke();
-      }
-      ctx.restore();
-
-      // Deep ocean swells along the bottom
-      const wavePalette = this.light
-        ? ['rgba(94, 166, 192, 0.34)', 'rgba(56, 134, 164, 0.48)', 'rgba(26, 98, 128, 0.62)']
-        : ['rgba(9, 44, 72, 0.62)', 'rgba(6, 30, 52, 0.82)', 'rgba(3, 15, 28, 0.96)'];
-      wavePalette.forEach((col, wi) => {
-        ctx.beginPath();
-        const baseY = h * (0.74 + wi * 0.075);
-        ctx.moveTo(0, h);
-        for (let i = 0; i <= 50; i++) {
-          const u = i / 50;
-          const y = baseY + Math.sin(u * 7.5 + t * (0.55 + wi * 0.22) + wi * 2.1) * (16 - wi * 2) + this.mySmooth * (4 + wi * 2);
-          ctx.lineTo(u * w, y);
-        }
-        ctx.lineTo(w, h);
+        ctx.moveTo(rx - 22, 0);
+        ctx.lineTo(rx + 28, 0);
+        ctx.lineTo(rx + w * 0.09, h * 0.88);
+        ctx.lineTo(rx - w * 0.05, h * 0.88);
         ctx.closePath();
-        ctx.fillStyle = col;
-        ctx.fill();
-      });
-
-      // Rising bioluminescent bubbles & shimmer motes
-      ctx.save();
-      if (!this.light) ctx.globalCompositeOperation = 'screen';
-      for (const m of this.motes) {
-        if (!this.staticMode) {
-          m.x = ((m.x + Math.sin(t + m.ph) * 0.002 * dt * this.speedCur) % 1 + 1) % 1;
-          m.y = ((m.y + m.vy * 1.15 * dt * this.speedCur) % 1 + 1) % 1;
-        }
-        const mx = m.x * w + this.mxSmooth * 18 * m.depth;
-        const my = m.y * h + this.mySmooth * 12 * m.depth;
-        const tw = 0.28 + 0.65 * (0.5 + 0.5 * Math.sin(t * 1.4 + m.ph));
-        ctx.fillStyle = this.light
-          ? `rgba(14, 110, 140, ${(tw * 0.34).toFixed(3)})`
-          : `rgba(128, 226, 255, ${(tw * 0.50 * this.brightCur).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(mx, my, m.r * 1.15, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
+
+      // Gentle drifting seabed silt/caustic mist + rising glowing micro-bubbles
+      if (this.mistTex) {
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        ctx.globalAlpha = this.light ? 0.16 : 0.22;
+        const mw = Math.max(w, 640);
+        const drift = (((t * 11) % mw) + mw) % mw;
+        ctx.drawImage(this.mistTex, -drift, h * 0.04, mw, h * 0.18);
+        ctx.drawImage(this.mistTex, mw - drift, h * 0.04, mw, h * 0.18);
+        ctx.restore();
+      }
+      this._drawGlowMotes(ctx, w, h, t, dt, this.light ? 'teal' : 'aqua', this.light ? 0.40 : 0.62, 'bubble');
     }
 
     _drawRoyalScene(ctx, w, h, t, dt) {
-      const bg = ctx.createRadialGradient(w * 0.55, h * 0.32, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.92);
-      if (this.light) {
-        bg.addColorStop(0, '#FCF8EE');
-        bg.addColorStop(0.55, '#F2E9D6');
-        bg.addColorStop(1, '#E4D6BA');
-      } else {
-        bg.addColorStop(0, '#1D140A');
-        bg.addColorStop(0.45, '#100B0A');
-        bg.addColorStop(0.85, '#070608');
-        bg.addColorStop(1, '#030304');
+      const bgTex = this._getSceneTex('royal');
+      if (bgTex) {
+        const px = -w * 0.03 + this.mxSmooth * 10;
+        const py = -h * 0.02 + this.mySmooth * 7;
+        ctx.drawImage(bgTex, px, py, w * 1.06, h * 1.05);
       }
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, w, h);
 
-      // Slow imperial silk gold ribbons sweeping smoothly across depth
+      // Soft sweeping imperial candlelight chiaroscuro sheen across the marble veins
       ctx.save();
-      ctx.globalCompositeOperation = this.light ? 'multiply' : 'screen';
-      for (let r = 0; r < 5; r++) {
-        ctx.beginPath();
-        const baseY = h * (0.24 + r * 0.14);
-        ctx.moveTo(0, baseY);
-        for (let i = 0; i <= 44; i++) {
-          const u = i / 44;
-          const y = baseY + Math.sin(u * 4.2 + t * (0.26 + r * 0.05) + r * 1.15) * (34 + r * 5) + this.mySmooth * (6 + r * 2);
-          ctx.lineTo(u * w, y);
-        }
-        ctx.strokeStyle = this.light
-          ? `rgba(168, 122, 42, ${(0.12 - r * 0.015).toFixed(3)})`
-          : `rgba(223, 185, 110, ${(0.16 - r * 0.02).toFixed(3)})`;
-        ctx.lineWidth = 1.6 + r * 0.4;
-        ctx.stroke();
-      }
+      ctx.globalCompositeOperation = this.light ? 'soft-light' : 'screen';
+      const glowX = w * (0.56 + Math.sin(t * 0.16) * 0.08) + this.mxSmooth * 24;
+      const glowY = h * (0.36 + Math.cos(t * 0.13) * 0.06) + this.mySmooth * 16;
+      const gg = ctx.createRadialGradient(glowX, glowY, 12, glowX, glowY, Math.max(w, h) * 0.55);
+      gg.addColorStop(0, this.light ? 'rgba(255, 240, 200, 0.34)' : 'rgba(223, 185, 110, 0.14)');
+      gg.addColorStop(0.5, this.light ? 'rgba(223, 185, 110, 0.10)' : 'rgba(165, 116, 44, 0.05)');
+      gg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = gg;
+      ctx.fillRect(0, 0, w, h);
       ctx.restore();
 
       if (this.terrainCache && !this.light) {
-        const th = h * 0.24;
+        const th = h * 0.22;
         ctx.save();
-        ctx.globalAlpha = 0.72;
+        ctx.globalAlpha = 0.62;
         ctx.drawImage(this.terrainCache, -14 + this.mxSmooth * 6, h - th + 4, w + 28, th);
         ctx.restore();
       }
 
-      // Floating warm gold leaf particles
-      ctx.save();
-      if (!this.light) ctx.globalCompositeOperation = 'screen';
-      for (const m of this.motes) {
-        if (!this.staticMode) {
-          m.x = ((m.x + m.vx * dt * this.speedCur) % 1 + 1) % 1;
-          m.y = ((m.y + m.vy * 1.1 * dt * this.speedCur) % 1 + 1) % 1;
-        }
-        const mx = m.x * w + this.mxSmooth * 22 * m.depth;
-        const my = m.y * h + this.mySmooth * 14 * m.depth;
-        const tw = 0.25 + 0.75 * (0.5 + 0.5 * Math.sin(t * 1.5 + m.ph));
-        ctx.fillStyle = this.light
-          ? `rgba(148, 102, 26, ${(tw * 0.36).toFixed(3)})`
-          : `rgba(255, 218, 142, ${(tw * 0.48 * this.brightCur).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(mx, my, m.r * 1.1, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.restore();
+      this._drawGlowMotes(ctx, w, h, t, dt, this.light ? 'warm' : 'gold', this.light ? 0.38 : 0.64);
     }
 
     drawFrame(dt) {
@@ -602,51 +820,21 @@ window.RoyaltyGraphics = (() => {
       }
 
       if (this.light) {
-        // Luminous Dawn Sky & Sunlit Mountain Horizon (Light Cosmic)
-        const sky = ctx.createLinearGradient(0, 0, w * 0.35, h);
-        sky.addColorStop(0, '#FBF9F4');
-        sky.addColorStop(0.55, '#F0EAE0');
-        sky.addColorStop(1, '#E2D8C7');
-        ctx.fillStyle = sky;
-        ctx.fillRect(0, 0, w, h);
-
-        const lg = ctx.createRadialGradient(w * 0.72, h * 0.24, 16, w * 0.68, h * 0.30, Math.max(w, h) * 0.78);
-        lg.addColorStop(0, 'rgba(223, 185, 110, 0.34)');
-        lg.addColorStop(0.45, 'rgba(196, 152, 82, 0.12)');
-        lg.addColorStop(1, 'rgba(0,0,0,0)');
-        ctx.fillStyle = lg;
-        ctx.fillRect(0, 0, w, h);
-
-        // Warm morning ridge silhouettes
-        const ridges = ['rgba(186, 174, 154, 0.42)', 'rgba(154, 140, 118, 0.56)'];
-        ridges.forEach((col, ri) => {
-          ctx.beginPath();
-          const baseY = h * (0.78 + ri * 0.08);
-          ctx.moveTo(0, h);
-          for (let i = 0; i <= 42; i++) {
-            const u = i / 42;
-            const y = baseY - (Math.sin(u * 4.8 + ri * 2.1) * 0.6 + Math.cos(u * 10.3 + ri) * 0.35) * (h * 0.065) + this.mySmooth * (3 + ri * 2);
-            ctx.lineTo(u * w, y);
-          }
-          ctx.lineTo(w, h);
-          ctx.closePath();
-          ctx.fillStyle = col;
-          ctx.fill();
-        });
-
-        for (const m of this.motes) {
-          if (!this.staticMode) {
-            m.x = ((m.x + m.vx * dt * this.speedCur) % 1 + 1) % 1;
-            m.y = ((m.y + m.vy * dt * this.speedCur) % 1 + 1) % 1;
-          }
-          const mx = m.x * w + this.mxSmooth * 18 * m.depth;
-          const my = m.y * h + this.mySmooth * 12 * m.depth;
-          const tw = 0.25 + 0.65 * (0.5 + 0.5 * Math.sin(t * 1.2 + m.ph));
-          ctx.fillStyle = `rgba(158, 115, 36, ${(tw * 0.28).toFixed(3)})`;
-          ctx.beginPath();
-          ctx.arc(mx, my, m.r, 0, Math.PI * 2);
-          ctx.fill();
+        const bgTex = this._getSceneTex('cosmic_light');
+        if (bgTex) {
+          ctx.drawImage(bgTex, -w * 0.03 + this.mxSmooth * 10, -h * 0.02 + this.mySmooth * 7, w * 1.06, h * 1.05);
         }
+        if (this.mistTex) {
+          ctx.save();
+          ctx.globalCompositeOperation = 'soft-light';
+          ctx.globalAlpha = 0.34;
+          const mw = Math.max(w, 640);
+          const drift = (((t * 12) % mw) + mw) % mw;
+          ctx.drawImage(this.mistTex, -drift, h * 0.68, mw, h * 0.18);
+          ctx.drawImage(this.mistTex, mw - drift, h * 0.68, mw, h * 0.18);
+          ctx.restore();
+        }
+        this._drawGlowMotes(ctx, w, h, t, dt, 'warm', 0.35);
         return;
       }
 

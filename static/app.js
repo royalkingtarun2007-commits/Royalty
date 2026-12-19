@@ -49,7 +49,7 @@ let liveSpeakCallback = null;
 let liveAudioQueue = [], liveStreamEnded = true, liveQueueGen = 0;
 let liveGreetBlobUrl = null, liveGreetFetching = false;
 let geminiWs = null, geminiMode = false, geminiLiveReady = false;
-let geminiPlayCtx = null, geminiNextTime = 0, geminiActiveNodes = [];
+let geminiPlayCtx = null, geminiPlayNode = null, geminiNextTime = 0, geminiActiveNodes = [];
 let geminiSpeakingActive = false, geminiSpeakingTailUntil = 0, geminiBargeHits = 0;
 let geminiUserRow = null, geminiAsstRow = null, geminiLastUserText = '';
 
@@ -543,7 +543,8 @@ function appendMessageDOM(m, prevUserPrompt = '') {
   // Chips row: brain + elapsed + clickable tool chips + actions
   const chipBar = document.createElement('div');
   chipBar.className = 'chip-bar';
-  if (m.provider) chipBar.innerHTML += `<span class="pill accent">${esc(m.provider)}</span>`;
+  const provLabel = m.provider === 'gemini-live' ? 'royalty-live' : m.provider;
+  if (provLabel) chipBar.innerHTML += `<span class="pill accent">${esc(provLabel)}</span>`;
   if (m.elapsed_s != null) chipBar.innerHTML += `<span class="pill mono">${m.elapsed_s}s</span>`;
 
   const toolDrawer = document.createElement('div');
@@ -1205,6 +1206,80 @@ class RoyaltyMicTap extends AudioWorkletProcessor {
 registerProcessor('royalty-mic-tap', RoyaltyMicTap);
 `;
 
+const _PLAY_WORKLET_CODE = `
+class RoyaltyPcmPlayer extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.cap = 24000 * 10;
+    this.ring = new Float32Array(this.cap);
+    this.rIdx = 0;
+    this.wIdx = 0;
+    this.count = 0;
+    this.primed = false;
+    this.prebuffer = 1440; // 60ms @ 24kHz jitter cushion
+    this.port.onmessage = ev => {
+      const m = ev.data;
+      if (m && m.type === 'flush') {
+        this.rIdx = 0;
+        this.wIdx = 0;
+        this.count = 0;
+        this.primed = false;
+        return;
+      }
+      if (m instanceof Float32Array) {
+        const len = m.length;
+        for (let i = 0; i < len; i++) {
+          if (this.count >= this.cap) {
+            this.rIdx = (this.rIdx + 1) % this.cap;
+            this.count--;
+          }
+          this.ring[this.wIdx] = m[i];
+          this.wIdx = (this.wIdx + 1) % this.cap;
+          this.count++;
+        }
+      }
+    };
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0] && outputs[0][0];
+    if (!out) return true;
+    const n = out.length;
+    if (!this.primed) {
+      if (this.count < this.prebuffer) {
+        out.fill(0);
+        return true;
+      }
+      this.primed = true;
+    }
+    if (this.count <= 0) {
+      out.fill(0);
+      if (this.primed) {
+        this.primed = false;
+        this.port.postMessage({ type: 'drained' });
+      }
+      return true;
+    }
+    const take = Math.min(n, this.count);
+    for (let i = 0; i < take; i++) {
+      out[i] = this.ring[this.rIdx];
+      this.rIdx = (this.rIdx + 1) % this.cap;
+    }
+    this.count -= take;
+    if (take < n) {
+      const last = take > 0 ? out[take - 1] : 0;
+      for (let i = take; i < n; i++) {
+        const fade = Math.max(0, 1 - (i - take + 1) / Math.max(1, n - take));
+        out[i] = last * fade * 0.4;
+      }
+      this.primed = false;
+      this.port.postMessage({ type: 'drained' });
+    }
+    return true;
+  }
+}
+registerProcessor('royalty-pcm-player', RoyaltyPcmPlayer);
+`;
+
 function prefetchLiveGreeting(force = false) {
   if (liveGreetFetching && !force) return;
   if (liveGreetBlobUrl && !force) return;
@@ -1380,13 +1455,16 @@ function _highPassFilterChunk(raw, hpState, sampleRate) {
 }
 
 function _flushGeminiPlayback() {
+  if (geminiPlayNode) {
+    try { geminiPlayNode.port.postMessage({ type: 'flush' }); } catch (_) {}
+  }
   while (geminiActiveNodes.length) {
     const n = geminiActiveNodes.pop();
     try { n.onended = null; n.stop(); n.disconnect(); } catch (_) {}
   }
   geminiNextTime = 0;
   geminiSpeakingActive = false;
-  geminiSpeakingTailUntil = performance.now() + 200;
+  geminiSpeakingTailUntil = performance.now() + 180;
   isSpeaking = false;
   document.getElementById('micBtn')?.classList.remove('speaking');
   const stopBtn = document.getElementById('stopSpeakBtn');
@@ -1402,15 +1480,7 @@ function _playGeminiPcmChunk(buf) {
   const i16 = new Int16Array(buf, 0, sampleCount);
   const f32 = new Float32Array(sampleCount);
   for (let i = 0; i < sampleCount; i++) f32[i] = i16[i] / 32768.0;
-  const audioBuf = geminiPlayCtx.createBuffer(1, sampleCount, 24000);
-  audioBuf.copyToChannel(f32, 0);
-  const src = geminiPlayCtx.createBufferSource();
-  src.buffer = audioBuf;
-  src.connect(geminiPlayCtx.destination);
-  const now = geminiPlayCtx.currentTime;
-  const startAt = Math.max(now + 0.012, geminiNextTime);
-  geminiNextTime = startAt + audioBuf.duration;
-  geminiActiveNodes.push(src);
+
   geminiSpeakingActive = true;
   isSpeaking = true;
   document.getElementById('micBtn')?.classList.add('speaking');
@@ -1418,12 +1488,27 @@ function _playGeminiPcmChunk(buf) {
   if (stopBtn) stopBtn.style.display = 'inline-flex';
   if (livePhase !== 'speaking') setLivePhase('speaking', 'ROYALTY Live · Speaking...');
   updateComposerActionButton();
+
+  if (geminiPlayNode) {
+    geminiPlayNode.port.postMessage(f32, [f32.buffer]);
+    return;
+  }
+
+  const audioBuf = geminiPlayCtx.createBuffer(1, sampleCount, 24000);
+  audioBuf.copyToChannel(f32, 0);
+  const src = geminiPlayCtx.createBufferSource();
+  src.buffer = audioBuf;
+  src.connect(geminiPlayCtx.destination);
+  const now = geminiPlayCtx.currentTime;
+  const startAt = Math.max(now + 0.02, geminiNextTime);
+  geminiNextTime = startAt + audioBuf.duration;
+  geminiActiveNodes.push(src);
   src.onended = () => {
     const idx = geminiActiveNodes.indexOf(src);
     if (idx >= 0) geminiActiveNodes.splice(idx, 1);
     if (!geminiActiveNodes.length && geminiPlayCtx && geminiPlayCtx.currentTime >= geminiNextTime - 0.04) {
       geminiSpeakingActive = false;
-      geminiSpeakingTailUntil = performance.now() + 260;
+      geminiSpeakingTailUntil = performance.now() + 200;
       isSpeaking = false;
       document.getElementById('micBtn')?.classList.remove('speaking');
       if (stopBtn) stopBtn.style.display = 'none';
@@ -1471,7 +1556,7 @@ async function startLiveConversation() {
 
   try {
     liveStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false, channelCount: 1 },
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
     });
     if (!liveActive) {
       liveStream.getTracks().forEach(t => t.stop());
@@ -1494,6 +1579,43 @@ async function startLiveConversation() {
         geminiPlayCtx = new AudioCtxCtor();
       }
       if (geminiPlayCtx.state === 'suspended') await geminiPlayCtx.resume();
+      geminiPlayNode = null;
+      if (geminiPlayCtx.audioWorklet) {
+        try {
+          const pBlob = new Blob([_PLAY_WORKLET_CODE], { type: 'application/javascript' });
+          const pUrl = URL.createObjectURL(pBlob);
+          try {
+            await geminiPlayCtx.audioWorklet.addModule(pUrl);
+          } finally {
+            URL.revokeObjectURL(pUrl);
+          }
+          if (liveActive && geminiPlayCtx) {
+            const pNode = new AudioWorkletNode(geminiPlayCtx, 'royalty-pcm-player');
+            const comp = geminiPlayCtx.createDynamicsCompressor();
+            comp.threshold.setValueAtTime(-14, geminiPlayCtx.currentTime);
+            comp.ratio.setValueAtTime(3, geminiPlayCtx.currentTime);
+            comp.attack.setValueAtTime(0.003, geminiPlayCtx.currentTime);
+            comp.release.setValueAtTime(0.15, geminiPlayCtx.currentTime);
+            pNode.connect(comp);
+            comp.connect(geminiPlayCtx.destination);
+            pNode.port.onmessage = ev => {
+              if (ev.data && ev.data.type === 'drained') {
+                geminiSpeakingActive = false;
+                geminiSpeakingTailUntil = performance.now() + 180;
+                isSpeaking = false;
+                document.getElementById('micBtn')?.classList.remove('speaking');
+                const sb = document.getElementById('stopSpeakBtn');
+                if (sb) sb.style.display = 'none';
+                updateComposerActionButton();
+                if (liveActive && livePhase === 'speaking') setLivePhase('listening', 'ROYALTY Live · Listening...');
+              }
+            };
+            geminiPlayNode = pNode;
+          }
+        } catch (_) {
+          geminiPlayNode = null;
+        }
+      }
     }
 
     const winSamples = liveCtx.sampleRate <= 24000 ? 512 : 1024;
@@ -1525,37 +1647,27 @@ async function startLiveConversation() {
       const netRms = Math.max(0, rms - liveNoiseFloor * 0.85);
       if (meter) meter.style.width = `${Math.min(100, Math.max(4, netRms * 2600))}%`;
 
-      // Real-time ROYALTY Live full-duplex path with 95Hz HPF + adaptive noise-floor speech gate
+      // Clean continuous full-duplex 16kHz PCM stream (native WebRTC AEC+NS+AGC, zero word chopping)
       if (geminiMode && geminiWs && geminiWs.readyState === WebSocket.OPEN && geminiLiveReady) {
-        if (liveCalFrames < 8) {
+        if (liveCalFrames < 6) {
           liveCalFrames += 1;
-          liveNoiseFloor = Math.max(0.002, Math.min(0.028, liveCalFrames === 1 ? rms : (liveNoiseFloor * 0.68 + rms * 0.32)));
-          livePreChunks.push(filtered);
-          if (livePreChunks.length > maxPreChunks) livePreChunks.shift();
-          geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, true));
+          liveNoiseFloor = Math.max(0.002, Math.min(0.025, liveCalFrames === 1 ? rms : (liveNoiseFloor * 0.65 + rms * 0.35)));
+          geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, false, 1.0));
           return;
         }
 
-        const gateOpenThresh = Math.max(0.0075, Math.min(0.045, liveNoiseFloor * 2.55));
-        const gateHoldThresh = gateOpenThresh * 0.65;
-        const speakerActive = geminiSpeakingActive || performance.now() < geminiSpeakingTailUntil;
-
+        const speakerActive = geminiSpeakingActive || (currentAudio && !currentAudio.paused) || performance.now() < geminiSpeakingTailUntil;
         if (speakerActive) {
-          geminiGateOpen = false;
-          geminiGateHangMs = 0;
-          liveSpeechHits = 0;
-          const bargeThresh = Math.max(0.055, liveNoiseFloor * 4.0);
+          const bargeThresh = Math.max(0.055, liveNoiseFloor * 4.2);
           if (rms >= bargeThresh) {
             geminiBargeHits += 1;
             if (geminiBargeHits >= 2) {
               _flushGeminiPlayback();
+              stopSpeaking();
               geminiSpeakingTailUntil = 0;
-              geminiGateOpen = true;
               setLivePhase('listening', 'ROYALTY Live · Hearing you...');
               aurora.setVoiceLevel(Math.min(1, netRms * 22));
-              for (const pre of livePreChunks) geminiWs.send(_floatToPcm16Buffer(pre, liveCtx.sampleRate, false, geminiSoftGain));
-              livePreChunks = [];
-              geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, false, geminiSoftGain));
+              geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, false, 1.0));
             } else {
               geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, true));
             }
@@ -1567,47 +1679,14 @@ async function startLiveConversation() {
         }
 
         geminiBargeHits = 0;
-        if (!geminiGateOpen) {
-          livePreChunks.push(filtered);
-          if (livePreChunks.length > maxPreChunks) livePreChunks.shift();
-          if (rms < gateOpenThresh) {
-            liveNoiseFloor = Math.max(0.002, Math.min(0.028, liveNoiseFloor * 0.94 + rms * 0.06));
-            liveSpeechHits = 0;
-            if (livePhase === 'listening') aurora.setVoiceLevel(0);
-            geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, true));
-          } else {
-            liveSpeechHits += 1;
-            if (liveSpeechHits >= 2) {
-              geminiGateOpen = true;
-              geminiGateHangMs = 0;
-              const tgtGain = rms >= 0.08 ? 1.0 : Math.min(2.6, 0.09 / Math.max(0.02, rms));
-              geminiSoftGain = geminiSoftGain * 0.7 + tgtGain * 0.3;
-              if (livePhase === 'listening') aurora.setVoiceLevel(Math.min(1, netRms * 22));
-              setLivePhase('listening', 'ROYALTY Live · Hearing you...');
-              for (const pre of livePreChunks) geminiWs.send(_floatToPcm16Buffer(pre, liveCtx.sampleRate, false, geminiSoftGain));
-              livePreChunks = [];
-              geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, false, geminiSoftGain));
-            } else {
-              geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, true));
-            }
-          }
-        } else {
-          if (rms >= gateHoldThresh) {
-            geminiGateHangMs = 0;
-            const tgtGain = rms >= 0.08 ? 1.0 : Math.min(2.6, 0.09 / Math.max(0.02, rms));
-            geminiSoftGain = geminiSoftGain * 0.85 + tgtGain * 0.15;
-          } else {
-            geminiGateHangMs += frameMs;
-          }
-          if (livePhase === 'listening') aurora.setVoiceLevel(Math.min(1, netRms * 22));
-          geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, false, geminiSoftGain));
-          if (geminiGateHangMs >= 520) {
-            geminiGateOpen = false;
-            geminiGateHangMs = 0;
-            liveSpeechHits = 0;
-            livePreChunks = [];
-          }
+        if (rms < Math.max(0.007, liveNoiseFloor * 2.1)) {
+          liveNoiseFloor = Math.max(0.002, Math.min(0.025, liveNoiseFloor * 0.94 + rms * 0.06));
+          if (livePhase === 'listening') aurora.setVoiceLevel(0);
+        } else if (livePhase === 'listening') {
+          aurora.setVoiceLevel(Math.min(1, netRms * 22));
         }
+        // Stream continuous natural high-passed audio so server VAD catches every soft consonant & phrase
+        geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, false, 1.0));
         return;
       }
 
@@ -1711,9 +1790,13 @@ async function startLiveConversation() {
     }
 
     if (geminiMode) {
+      // Connect WS immediately while playing cached crystal-clear greeting in parallel (<150ms startup!)
       _connectGeminiLiveWs();
+      _playLiveGreeting(() => {
+        if (liveActive) setLivePhase('listening', 'ROYALTY Live · Listening...');
+      });
     } else {
-      await new Promise(r => setTimeout(r, 100));
+      await new Promise(r => setTimeout(r, 80));
       if (!liveActive) return;
       _playLiveGreeting(resumeLiveAfterSpeech);
     }
@@ -1746,7 +1829,11 @@ function _connectGeminiLiveWs() {
 
   ws.onopen = () => {
     if (!liveActive || geminiWs !== ws) return;
-    ws.send(JSON.stringify({ type: 'init', conversation_id: currentConvId || '' }));
+    ws.send(JSON.stringify({
+      type: 'init',
+      conversation_id: currentConvId || '',
+      skip_remote_greeting: true,
+    }));
   };
 
   ws.onmessage = ev => {
@@ -1766,8 +1853,10 @@ function _connectGeminiLiveWs() {
       currentConvId = msg.conversation_id;
     } else if (msg.type === 'ready') {
       geminiLiveReady = true;
-      setLivePhase('speaking', `ROYALTY Live · Greeting (${msg.voice || 'Charon'})...`);
-      document.getElementById('voiceHint').textContent = `ROYALTY Live ready (${msg.voice || 'Charon'}) — speak anytime or tap Mute.`;
+      if (!isSpeaking) {
+        setLivePhase('listening', 'ROYALTY Live · Listening...');
+      }
+      document.getElementById('voiceHint').textContent = 'ROYALTY Live ready — speak anytime or tap Mute.';
     } else if (msg.type === 'greeting_done') {
       if (!geminiSpeakingActive && liveActive) {
         setLivePhase('listening', 'ROYALTY Live · Listening...');
@@ -2133,6 +2222,7 @@ async function stopLiveConversation() {
     try { geminiWs.close(); } catch (_) {}
     geminiWs = null;
   }
+  if (geminiPlayNode) { try { geminiPlayNode.port.onmessage = null; geminiPlayNode.disconnect(); } catch (_) {} geminiPlayNode = null; }
   if (geminiPlayCtx) { try { await geminiPlayCtx.close(); } catch (_) {} geminiPlayCtx = null; }
   stopSpeaking();
   const btn = document.getElementById('liveBtn');
