@@ -1,0 +1,39 @@
+# Secrets, credentials & keys
+.env
+.env.*
+!.env.example
+api.txt
+*.key
+*.pem
+credentials.json
+token.json
+
+# Personal user data, memory & runtime state
+memory.json
+memory.json.bak
+memory.corrupt-*.json
+contacts.json
+contacts.json.bak
+conversations.json
+settings.json
+usage.json
+attendance_config.json
+jobs_state.json
+actions.jsonl
+
+# Generated artifacts, uploads & logs
+uploads/
+resumes/
+*.log
+svc_out.txt
+svc_err.txt
+voice_tmp_*
+*.wav
+
+# Python & IDE caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.vscode/
+.idea/

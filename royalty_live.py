@@ -1,0 +1,388 @@
+"""
+gemini_live.py - Real-time full-duplex Gemini Live WebSocket bridge for ROYALTY.
+
+Streams continuous 16kHz PCM mic frames from the browser directly to Gemini Live
+(`gemini-3.1-flash-live-preview`), receives continuous 24kHz PCM native audio +
+real-time input/output transcriptions + instant user barge-in (`interrupted`),
+and executes ROYALTY tools asynchronously with full confirmation guardrails.
+"""
+import os
+import re
+import json
+import time
+import asyncio
+import datetime
+
+from fastapi import WebSocketDisconnect
+from google import genai
+from google.genai import types
+
+import env_loader  # noqa: F401 - ensure .env keys are loaded
+import main
+import desktop_tool
+import gmail_tool
+import voice
+
+GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "").strip() or "gemini-3.1-flash-live-preview"
+LIVE_VOICES = ("Charon", "Orus", "Fenrir", "Puck", "Aoede", "Kore")
+
+_EDGE_TO_GEMINI_VOICE = {
+    "en-US-BrianNeural": "Charon",
+    "en-US-AndrewNeural": "Charon",
+    "en-GB-RyanNeural": "Orus",
+    "en-US-ChristopherNeural": "Fenrir",
+    "en-US-BrianMultilingualNeural": "Charon",
+    "en-IN-PrabhatNeural": "Orus",
+    "en-IN-NeerjaExpressiveNeural": "Aoede",
+    "en-US-AvaMultilingualNeural": "Aoede",
+    "en-IN-NeerjaNeural": "Aoede",
+}
+
+
+def resolve_live_voice(cfg: dict) -> str:
+    """Resolve the Gemini Live studio voice name from saved settings."""
+    v = str((cfg or {}).get("live_voice_name") or "").strip()
+    if v in LIVE_VOICES:
+        return v
+    edge_v = str((cfg or {}).get("voice_name") or "").strip()
+    return _EDGE_TO_GEMINI_VOICE.get(edge_v, "Charon")
+
+
+def gemini_tool_declarations():
+    """Convert ROYALTY's compact tool specs to Google GenAI FunctionDeclarations."""
+    decls = []
+    for t in main.LIVE_TOOLS:
+        fn = t.get("function") or {}
+        params = dict(fn.get("parameters") or {"type": "object", "properties": {}})
+        if not params.get("properties"):
+            params = {"type": "object", "properties": {}}
+        decls.append(types.FunctionDeclaration(
+            name=fn["name"],
+            description=fn.get("description", ""),
+            parameters_json_schema=params,
+        ))
+    return decls
+
+
+def _build_live_config(cfg: dict) -> types.LiveConnectConfig:
+    vname = resolve_live_voice(cfg)
+    return types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=vname)
+            )
+        ),
+        system_instruction=main._build_gemini_live_system(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(
+                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                silence_duration_ms=520,
+                prefix_padding_ms=180,
+            ),
+            activity_handling=types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+        ),
+        context_window_compression=types.ContextWindowCompressionConfig(
+            sliding_window=types.SlidingWindow()
+        ),
+        tools=[types.Tool(function_declarations=gemini_tool_declarations())],
+    )
+
+
+async def _execute_live_tool(fn_name: str, fn_args: dict, cfg: dict, cid: str, action_lock):
+    """Run a single ROYALTY tool asynchronously while preserving trading & mail guardrails."""
+    eff_name = fn_name
+    if fn_name == "prepare_order" and not cfg.get("trading_enabled") and not cfg.get("demo_mode"):
+        return eff_name, {"status": "error", "error": "Trading is OFF in Settings. Enable trading in Settings to prepare orders."}
+    if fn_name in desktop_tool.REGISTRY and not cfg.get("desktop_control_enabled", True):
+        return eff_name, {"status": "blocked", "error": "Desktop cursor/keyboard control is paused in Settings."}
+    if fn_name == "send_mail" and cfg.get("confirm_before_send_mail"):
+        eff_name = "create_draft"
+        outcome = await asyncio.to_thread(gmail_tool.create_draft, **fn_args)
+        if isinstance(outcome, dict):
+            outcome["note"] = "Saved as a draft because 'confirm before sending' is ON in Settings."
+        return eff_name, outcome
+
+    func = main.REGISTRY.get(fn_name)
+    if not func:
+        return eff_name, {"status": "error", "error": f"unknown tool {fn_name}"}
+    try:
+        outcome = await asyncio.to_thread(func, **fn_args)
+    except TypeError as e:
+        outcome = {"status": "error", "error": f"bad arguments: {e}"}
+    except Exception as e:
+        outcome = {"status": "error", "error": str(e)[:250]}
+
+    entry = json.dumps({
+        "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        "tool": eff_name, "args": fn_args, "result": outcome, "conversation_id": cid,
+    })
+
+    def _log():
+        with action_lock:
+            with open(main.ACTION_LOG, "a", encoding="utf-8") as af:
+                af.write(entry + "\n")
+
+    await asyncio.to_thread(_log)
+    return eff_name, outcome
+
+
+async def handle_gemini_live_ws(
+    websocket,
+    *,
+    load_settings,
+    get_or_create_conv,
+    append_conv_exchange,
+    extract_sources_and_cards,
+    mint_order_token,
+    structured_usage,
+    agent_lock,
+    action_lock,
+):
+    """Bridge browser WebSocket PCM16/24 audio and JSON events with Gemini Live API."""
+    await websocket.accept()
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        await websocket.send_json({"type": "fallback", "reason": "GEMINI_API_KEY not configured"})
+        await websocket.close()
+        return
+
+    try:
+        init_raw = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+        init_msg = json.loads(init_raw) if init_raw else {}
+    except Exception:
+        init_msg = {}
+
+    cfg = load_settings()
+    cid_req = init_msg.get("conversation_id") or None
+    conv, _ = get_or_create_conv(cid_req, persist_empty=False)
+    cid = conv["id"]
+    await websocket.send_json({"type": "conv", "conversation_id": cid, "title": conv.get("title")})
+
+    vname = resolve_live_voice(cfg)
+    live_cfg = _build_live_config(cfg)
+    client = genai.Client(api_key=api_key)
+
+    try:
+        async with client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=live_cfg) as session:
+            # Seed last few conversation turns silently so Live remembers ongoing chat context
+            seed_turns = []
+            for m in (conv.get("messages") or [])[-8:]:
+                role = "user" if m.get("role") == "user" else "model"
+                txt = (m.get("content") or "").strip()[:500]
+                if txt:
+                    seed_turns.append(types.Content(role=role, parts=[types.Part(text=txt)]))
+            seed_turns.append(types.Content(
+                role="user",
+                parts=[types.Part(text="[Session Start] Speak your single opening greeting aloud right now: I am at your command, my king. What can I do for you?")],
+            ))
+            await session.send_client_content(turns=seed_turns, turn_complete=True)
+            await websocket.send_json({"type": "ready", "model": GEMINI_LIVE_MODEL, "voice": vname})
+
+            stop_ev = asyncio.Event()
+            state = {
+                "phase": "greeting",  # "greeting" until greeting finishes or user speaks
+                "user_buf": "",
+                "user_committed": False,
+                "asst_buf": "",
+                "tools_log": [],
+                "turn_t0": time.time(),
+            }
+
+            async def _commit_user_if_needed():
+                if state["phase"] != "greeting" and not state["user_committed"] and state["user_buf"].strip():
+                    u_txt = voice._fix_mojibake(state["user_buf"]).strip()
+                    state["user_committed"] = True
+                    await websocket.send_json({"type": "user_commit", "text": u_txt})
+                    if re.match(r"^(stop live|end live|exit live|stop listening|bye royalty)\.?$", u_txt, flags=re.IGNORECASE):
+                        await websocket.send_json({"type": "control", "action": "stop_live"})
+                        stop_ev.set()
+
+            async def _ws_to_gemini():
+                try:
+                    while not stop_ev.is_set():
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        raw_bytes = msg.get("bytes")
+                        if raw_bytes:
+                            await session.send_realtime_input(
+                                audio=types.Blob(data=raw_bytes, mime_type="audio/pcm;rate=16000")
+                            )
+                            continue
+                        txt_msg = msg.get("text")
+                        if txt_msg:
+                            try:
+                                ev = json.loads(txt_msg)
+                            except Exception:
+                                continue
+                            etype = ev.get("type")
+                            if etype == "stop":
+                                stop_ev.set()
+                                break
+                            elif etype == "audio_stream_end":
+                                await session.send_realtime_input(audio_stream_end=True)
+                            elif etype == "text" and ev.get("text"):
+                                await session.send_client_content(
+                                    turns=types.Content(role="user", parts=[types.Part(text=str(ev["text"]))]),
+                                    turn_complete=True,
+                                )
+                except WebSocketDisconnect:
+                    pass
+                finally:
+                    stop_ev.set()
+
+            async def _gemini_to_ws():
+                try:
+                    while not stop_ev.is_set():
+                        async for resp in session.receive():
+                            if stop_ev.is_set():
+                                break
+                            if getattr(resp, "tool_call", None):
+                                await _commit_user_if_needed()
+                                fresps = []
+                                cur_cfg = load_settings()
+                                for fc in resp.tool_call.function_calls:
+                                    fn_name = fc.name
+                                    fn_args = dict(fc.args or {})
+                                    await websocket.send_json({
+                                        "type": "status", "step": "tool", "tool": fn_name, "text": f"Running {fn_name}...",
+                                    })
+                                    await websocket.send_json({"type": "tool_start", "name": fn_name, "args": fn_args})
+                                    eff_name, outcome = await _execute_live_tool(fn_name, fn_args, cur_cfg, cid, action_lock)
+                                    st_flag = outcome.get("status", "ok") if isinstance(outcome, dict) else "ok"
+                                    state["tools_log"].append({"name": eff_name, "args": fn_args, "status": st_flag, "result": outcome})
+                                    await websocket.send_json({
+                                        "type": "tool_end", "name": eff_name, "args": fn_args, "status": st_flag, "result": outcome,
+                                    })
+                                    fresps.append(types.FunctionResponse(
+                                        id=fc.id,
+                                        name=fn_name,
+                                        response=outcome if isinstance(outcome, dict) else {"result": outcome},
+                                    ))
+                                await session.send_tool_response(function_responses=fresps)
+
+                            sc = getattr(resp, "server_content", None)
+                            if not sc:
+                                continue
+
+                            if getattr(sc, "interrupted", False):
+                                await websocket.send_json({"type": "interrupted"})
+                                state["asst_buf"] = ""
+                                continue
+
+                            it = getattr(sc, "input_transcription", None)
+                            if it and getattr(it, "text", None):
+                                if state["phase"] == "greeting":
+                                    state["phase"] = "active"
+                                    state["asst_buf"] = ""
+                                    state["tools_log"] = []
+                                    state["turn_t0"] = time.time()
+                                state["user_buf"] += voice._fix_mojibake(it.text, strip=False)
+                                state["user_committed"] = False
+                                await websocket.send_json({"type": "user_delta", "text": state["user_buf"].strip()})
+
+                            ot = getattr(sc, "output_transcription", None)
+                            if ot and getattr(ot, "text", None):
+                                await _commit_user_if_needed()
+                                state["asst_buf"] += voice._fix_mojibake(ot.text, strip=False)
+                                clean_out = (
+                                    voice.sanitize_live_speech(state["asst_buf"])
+                                    if state["phase"] != "greeting"
+                                    else voice._fix_mojibake(state["asst_buf"])
+                                )
+                                await websocket.send_json({"type": "text_replace", "text": clean_out})
+
+                            mt = getattr(sc, "model_turn", None)
+                            if mt and mt.parts:
+                                await _commit_user_if_needed()
+                                for p in mt.parts:
+                                    ind = getattr(p, "inline_data", None)
+                                    if ind and ind.data:
+                                        await websocket.send_bytes(ind.data)
+
+                            if getattr(sc, "turn_complete", False):
+                                if state["phase"] == "greeting":
+                                    g_txt = voice._fix_mojibake(state["asst_buf"]) or voice.LIVE_GREETING
+                                    await websocket.send_json({"type": "greeting_done", "text": g_txt})
+                                    state["phase"] = "active"
+                                else:
+                                    await _commit_user_if_needed()
+                                    u_txt = voice._fix_mojibake(state["user_buf"]).strip()
+                                    a_txt = voice.sanitize_live_speech(state["asst_buf"]).strip()
+                                    tools_log = state["tools_log"]
+                                    if u_txt or a_txt or tools_log:
+                                        elapsed = round(time.time() - state["turn_t0"], 2)
+                                        sources, market_data, draft_preview, sent_receipt = extract_sources_and_cards(tools_log)
+                                        pending = mint_order_token(load_settings())
+                                        now_hm = datetime.datetime.now().strftime("%H:%M")
+                                        asst_msg = {
+                                            "role": "assistant",
+                                            "content": a_txt or "Done.",
+                                            "provider": "gemini-live",
+                                            "model": GEMINI_LIVE_MODEL,
+                                            "elapsed_s": elapsed,
+                                            "tools": tools_log,
+                                            "sources": sources,
+                                            "market_data": market_data,
+                                            "draft_preview": draft_preview,
+                                            "sent_receipt": sent_receipt,
+                                            "created_at": now_hm,
+                                        }
+                                        u_msg = {"role": "user", "content": u_txt or "[Voice message]", "created_at": now_hm}
+                                        updated_conv = append_conv_exchange(cid, u_msg, asst_msg)
+                                        with agent_lock:
+                                            main.turns.append([
+                                                {"role": "user", "content": u_msg["content"]},
+                                                {"role": "assistant", "content": asst_msg["content"]},
+                                            ])
+                                        await websocket.send_json({
+                                            "type": "answer",
+                                            **asst_msg,
+                                            "user_text": u_msg["content"],
+                                            "conversation_title": (updated_conv or {}).get("title"),
+                                            "pending_order": pending,
+                                            "usage": structured_usage(),
+                                        })
+                                    await websocket.send_json({"type": "turn_done"})
+
+                                state["user_buf"] = ""
+                                state["user_committed"] = False
+                                state["asst_buf"] = ""
+                                state["tools_log"] = []
+                                state["turn_t0"] = time.time()
+                except WebSocketDisconnect:
+                    pass
+                except Exception as e:
+                    if not stop_ev.is_set():
+                        try:
+                            ev_type = "fallback" if state["phase"] == "greeting" else "error"
+                            await websocket.send_json({
+                                "type": ev_type,
+                                "reason" if ev_type == "fallback" else "error": str(e)[:220],
+                            })
+                        except Exception:
+                            pass
+                finally:
+                    stop_ev.set()
+
+            t1 = asyncio.create_task(_ws_to_gemini())
+            t2 = asyncio.create_task(_gemini_to_ws())
+            done, pending_tasks = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+            stop_ev.set()
+            for pt in pending_tasks:
+                pt.cancel()
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+    except Exception as e:
+        try:
+            await websocket.send_json({"type": "fallback", "reason": str(e)[:220]})
+        except Exception:
+            pass
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass

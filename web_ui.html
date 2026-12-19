@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ROYALTY — Your Sovereign AI</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=Inter:wght@400;500;600;700&family=Italiana&family=JetBrains+Mono:wght@400;600&family=Lora:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Outfit:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,600;0,700;1,600&family=Plus+Jakarta+Sans:wght@600;700&family=Source+Serif+4:ital,wght@0,400;0,600;0,700;1,400&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261216a" />
+</head>
+<body data-backdrop="cosmic" data-font="sovereign">
+  <canvas id="auroraCanvas"></canvas>
+  <div class="bg-veil"></div>
+
+  <!-- Golden Particles Wordmark Splash Screen -->
+  <div id="startupOverlay" role="status" aria-label="ROYALTY">
+    <canvas id="titleFxCanvas"></canvas>
+    <canvas id="titleSplashCanvas"></canvas>
+    <div class="splash-skip-hint">Click or press any key to enter</div>
+  </div>
+
+  <div class="shell" id="appShell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" id="sidebar" aria-label="Main navigation">
+      <div class="brand-row">
+        <div class="brand-mark">
+          <div class="brand-title-stack">
+            <span class="brand-text" id="brandAppName">ROYALTY</span>
+            <span class="brand-sub nav-label">THINK · PLAN · EXECUTE</span>
+          </div>
+        </div>
+        <button class="icon-btn" title="Collapse sidebar" aria-label="Collapse sidebar" onclick="toggleSidebar()">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+      </div>
+
+      <button class="new-chat-btn" onclick="startNewChat()">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        <span class="nav-label">New chat</span>
+      </button>
+
+      <nav class="nav-links">
+        <button class="nav-item active" data-view="chat" onclick="switchView('chat')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span class="nav-label">Chat</span>
+        </button>
+        <button class="nav-item" data-view="home" onclick="switchView('home')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+          <span class="nav-label">Home</span>
+        </button>
+        <button class="nav-item" data-view="attendance" onclick="switchView('attendance')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          <span class="nav-label">Attendance</span>
+        </button>
+        <button class="nav-item" data-view="jobs" onclick="switchView('jobs')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/></svg>
+          <span class="nav-label">Jobs &amp; Apply</span>
+        </button>
+        <button class="nav-item" data-view="history" onclick="switchView('history')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          <span class="nav-label">History</span>
+        </button>
+        <button class="nav-item" data-view="memory" onclick="switchView('memory')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a4 4 0 0 1 4 4v1a4 4 0 0 1-4 4 4 4 0 0 1-4-4V6a4 4 0 0 1 4-4z"/><path d="M6 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/></svg>
+          <span class="nav-label">Memory</span>
+        </button>
+        <button class="nav-item" data-view="brains" onclick="switchView('brains')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
+          <span class="nav-label">Brains</span>
+        </button>
+        <button class="nav-item" data-view="settings" onclick="switchView('settings')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="nav-label">Settings</span>
+        </button>
+      </nav>
+
+      <div class="conv-list-wrap" id="sidebarConvs"></div>
+    </aside>
+
+    <!-- Center Main Column -->
+    <div class="center-col">
+      <header class="topbar">
+        <div class="top-left">
+          <span class="top-title" id="topConvTitle">New conversation</span>
+        </div>
+        <button class="search-pill-btn" onclick="openSearchModal()" title="Search conversations (Ctrl+K)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span class="search-pill-text">Search anything...</span>
+          <span class="mono search-pill-kbd">(Ctrl + K)</span>
+        </button>
+        <div class="top-right">
+          <span class="pill accent action-status-pill" id="actionStatusPill" style="display:none;"><span class="dot-sm"></span><span id="actionStatusText">Operating...</span></span>
+          <button class="icon-btn" id="desktopToggleBtn" title="Desktop Control ON (Cursor/Keyboard/Vision · Move cursor to 0,0 top-left failsafe to abort)" aria-label="Toggle desktop automation" onclick="toggleDesktopControl()">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/></svg>
+          </button>
+          <button class="icon-btn" id="speakToggleBtn" title="Toggle spoken replies" aria-label="Toggle spoken replies" onclick="toggleSpeakReplies()">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+          </button>
+          <button class="btn btn-sm" id="stopSpeakBtn" style="display:none;" onclick="stopSpeaking()">Stop speaking</button>
+          <button class="icon-btn" id="privacyBtn" title="Privacy mode (blurs balances & email details)" aria-label="Toggle privacy mode" onclick="toggleSetting('privacy_mode')">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+          <button class="icon-btn" id="themeBtn" title="Switch Dark/Light theme" aria-label="Switch theme" onclick="toggleTheme()">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+          <button class="icon-btn" id="todayToggleBtn" title="Toggle Telemetry Dock" aria-label="Toggle Telemetry Dock" onclick="toggleTodayPanel()">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+          </button>
+          <button class="user-crest-btn" title="Tarun Profile & Memory" aria-label="Tarun Profile" onclick="switchView('memory'); activeMemTab='profile'; renderMemoryView()">T</button>
+        </div>
+      </header>
+
+      <div class="demo-banner" id="demoBanner">
+        <span>DEMO MODE ACTIVE — Mail, portfolio, jobs, and orders are simulated for presentation.</span>
+        <button class="btn btn-sm" onclick="toggleSetting('demo_mode')">Exit Demo</button>
+      </div>
+      <div class="offline-banner" id="offlineBanner">
+        You appear offline — market and web tools are unavailable, while local voice and memory remain available.
+      </div>
+
+      <div class="view-wrap">
+        <!-- VIEW 1: CHAT -->
+        <section class="view active" id="view-chat" aria-label="Chat">
+          <div class="chat-scroll" id="chatScroll">
+            <div class="checklist-card" id="firstRunCard" style="display:none;"></div>
+            <div class="chat-inner" id="chatMessages"></div>
+            <div id="liveTrackerSlot"></div>
+          </div>
+
+          <div class="composer-area">
+            <div class="composer-shell">
+              <div class="live-voice-bar" id="liveVoiceBar" style="display:none;" role="status" aria-live="polite">
+                <div class="live-voice-left">
+                  <span class="live-orb" id="liveOrb"></span>
+                  <span class="live-label" id="liveLabel">Live Talk · Listening for you...</span>
+                </div>
+                <div class="live-voice-right">
+                  <div class="live-meter"><div class="live-meter-fill" id="liveMeterFill"></div></div>
+                  <button class="btn btn-sm live-mute-btn" id="liveMuteBtn" title="Mute / Unmute microphone in Live (M)" onclick="toggleLiveMute()">Mute</button>
+                  <button class="btn btn-sm" id="liveInterruptBtn" style="display:none;" onclick="stopAllOutput()">Interrupt</button>
+                  <button class="btn btn-sm btn-danger" onclick="stopLiveConversation()">End Live</button>
+                </div>
+              </div>
+              <div class="slash-popup" id="slashPopup">
+                <div class="slash-opt" onclick="pickSlash('/deep ')"><span>/deep</span><span class="muted">Stronger analysis</span></div>
+                <div class="slash-opt" onclick="pickSlash('/best ')"><span>/best</span><span class="muted">NVIDIA pool / top model</span></div>
+                <div class="slash-opt" onclick="pickSlash('/usage')"><span>/usage</span><span class="muted">Open Brains & quotas</span></div>
+                <div class="slash-opt" onclick="pickSlash('/memory')"><span>/memory</span><span class="muted">Open Memory page</span></div>
+              </div>
+              <div class="composer-box gemini-composer">
+                <input type="file" id="chatImageInput" accept="image/*" style="display:none;" onchange="onChatImageSelected(event)" />
+                <div id="chatAttachPreview" class="chat-attach-preview" style="display:none;"></div>
+                <textarea id="chatInput" rows="1" placeholder="Ask ROYALTY anything, attach/paste an attendance sheet, or tap Live / Mic..."></textarea>
+                <div class="composer-bar">
+                  <div class="composer-left">
+                    <div class="mode-wrap">
+                      <select id="modeSelect" aria-label="Brain mode" onchange="onModeChange()">
+                        <option value="fast">Fast</option>
+                        <option value="deep">Deep</option>
+                        <option value="best" id="bestOpt">Best</option>
+                      </select>
+                    </div>
+                    <button class="icon-btn" id="attachImgBtn" title="Attach or paste image (Ctrl+V)" aria-label="Attach image" onclick="document.getElementById('chatImageInput').click()">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    </button>
+                    <button class="live-pill-btn" id="liveBtn" title="Hands-free Live Voice Conversation" onclick="toggleLiveConversation()">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v20M6 7v10M18 7v10M2 10v4M22 10v4"/></svg>
+                      <span>Live</span>
+                    </button>
+                  </div>
+                  <div class="composer-right">
+                    <div class="rec-controls" id="recControls">
+                      <div class="wave-bars show" id="waveBars">
+                        <div class="wave-bar"></div><div class="wave-bar"></div><div class="wave-bar"></div><div class="wave-bar"></div><div class="wave-bar"></div>
+                      </div>
+                      <span class="mono rec-clock" id="recClock">0:00</span>
+                      <button class="icon-btn rec-cancel-btn" id="recCancelBtn" title="Discard recording" aria-label="Discard recording" onclick="cancelMicRecording()">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                      </button>
+                      <button class="btn btn-sm btn-primary rec-send-btn" id="recSendBtn" title="Finish recording & send directly" onclick="stopMicAndTranscribe(true)">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><polyline points="20 6 9 17 4 12"/></svg>
+                        <span>Send voice</span>
+                      </button>
+                    </div>
+                    <button class="mic-btn" id="micBtn" title="Click to record (hold Space when empty)" aria-label="Record voice message" onclick="toggleMic()">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                    </button>
+                    <button class="send-circle-btn" id="sendBtn" title="Send message" aria-label="Send or stop response" onclick="onSendOrStopClick()">
+                      <svg id="sendIconArrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                      <svg id="sendIconStop" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" style="display:none;"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div id="voiceHint" style="font-size:11px; color:var(--muted); margin-top:5px; min-height:15px;" aria-live="polite"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: HOME DASHBOARD -->
+        <section class="view" id="view-home" aria-label="Home Dashboard">
+          <div class="view-scroll">
+            <div class="dash-grid" id="homeGrid"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 2B: DAILY ATTENDANCE -->
+        <section class="view" id="view-attendance" aria-label="Daily Attendance">
+          <div class="view-scroll" style="max-width:1020px; width:100%; margin:0 auto;" id="attendanceBody"></div>
+        </section>
+
+        <!-- VIEW 2C: JOB HUNTER & AUTO-APPLY -->
+        <section class="view" id="view-jobs" aria-label="Job Hunter & Auto-Apply">
+          <div class="view-scroll" style="max-width:1040px; width:100%; margin:0 auto;" id="jobsBody"></div>
+        </section>
+
+        <!-- VIEW 3: HISTORY -->
+        <section class="view" id="view-history" aria-label="History">
+          <div class="view-scroll" style="max-width:980px; width:100%; margin:0 auto;">
+            <div class="subtabs">
+              <button class="subtab active" id="histTabConvs" onclick="switchHistoryTab('convs')">Conversations</button>
+              <button class="subtab" id="histTabAct" onclick="switchHistoryTab('activity')">Activity Log</button>
+            </div>
+            <div id="historyBody"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: MEMORY -->
+        <section class="view" id="view-memory" aria-label="Memory">
+          <div class="view-scroll" style="max-width:980px; width:100%; margin:0 auto;">
+            <div style="display:flex; justify-content:flex-end; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+              <div style="display:flex; gap:8px;">
+                <a class="btn btn-sm" href="/api/memory/export" download>Export JSON</a>
+                <label class="btn btn-sm" style="cursor:pointer;">Import JSON <input type="file" accept=".json" style="display:none;" onchange="importMemoryFile(event)"/></label>
+              </div>
+            </div>
+            <div class="subtabs" id="memTabs"></div>
+            <div id="memBody"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: BRAINS -->
+        <section class="view" id="view-brains" aria-label="AI Brains">
+          <div class="view-scroll" style="max-width:980px; width:100%; margin:0 auto;" id="brainsBody"></div>
+        </section>
+
+        <!-- VIEW 6: SETTINGS -->
+        <section class="view" id="view-settings" aria-label="Settings">
+          <div class="view-scroll" style="max-width:820px; width:100%; margin:0 auto;" id="settingsBody"></div>
+        </section>
+      </div>
+
+      <!-- Mobile Bottom Bar (Section 14) -->
+      <nav class="mobile-bar" aria-label="Mobile navigation">
+        <button class="nav-item" style="justify-content:center;" onclick="switchView('chat')">Chat</button>
+        <button class="nav-item" style="justify-content:center;" onclick="switchView('home')">Home</button>
+        <button class="nav-item" style="justify-content:center;" onclick="switchView('history')">History</button>
+        <button class="nav-item" style="justify-content:center;" onclick="document.getElementById('appShell').classList.toggle('mobile-nav-open')">More</button>
+      </nav>
+    </div>
+
+    <!-- Right Today Panel -->
+    <aside class="today-panel" id="todayPanel" aria-label="Today glance"></aside>
+  </div>
+
+  <!-- Ctrl+K Search Modal -->
+  <div class="modal-bg" id="searchModal" onclick="if(event.target===this) closeSearchModal()">
+    <div class="modal-card">
+      <div style="padding:12px 14px; border-bottom:1px solid var(--border); display:flex; gap:8px;">
+        <input id="globalSearchInput" placeholder="Search all conversations..." style="flex:1;" oninput="runGlobalSearch()" />
+        <button class="btn btn-sm" onclick="closeSearchModal()">Esc</button>
+      </div>
+      <div style="padding:10px 14px; overflow-y:auto;" id="globalSearchResults"></div>
+    </div>
+  </div>
+
+  <!-- Centered Confirmation / Input Dialog Modal -->
+  <div class="modal-bg confirm-modal-bg" id="dialogModal" role="dialog" aria-modal="true" aria-labelledby="dialogTitle" onclick="if(event.target===this) closeDialogModal(null)">
+    <div class="modal-card confirm-modal-card">
+      <div class="confirm-modal-head">
+        <span class="confirm-modal-title" id="dialogTitle">Confirm</span>
+        <button class="icon-btn" style="width:28px; height:28px;" aria-label="Close" onclick="closeDialogModal(null)">&times;</button>
+      </div>
+      <div class="confirm-modal-body">
+        <p id="dialogMessage" class="confirm-modal-msg"></p>
+        <input id="dialogInput" class="confirm-modal-input" style="display:none;" />
+      </div>
+      <div class="confirm-modal-actions">
+        <button class="btn" id="dialogCancelBtn" onclick="closeDialogModal(null)">Cancel</button>
+        <button class="btn btn-primary" id="dialogConfirmBtn">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/splash3d.js?v=20261216a"></script>
+  <script src="/static/graphics.js?v=20261216a"></script>
+  <script src="/static/app.js?v=20261216a"></script>
+</body>
+</html>
