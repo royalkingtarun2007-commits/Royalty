@@ -48,7 +48,7 @@ let liveSpeechStarted = false, liveSilenceMs = 0, liveNoiseFloor = 0.008;
 let liveSpeakCallback = null;
 let liveAudioQueue = [], liveStreamEnded = true, liveQueueGen = 0;
 let liveGreetBlobUrl = null, liveGreetFetching = false;
-let geminiWs = null, geminiMode = false, geminiLiveReady = false;
+let geminiWs = null, geminiMode = false, geminiLiveReady = false, geminiPendingFrames = [];
 let geminiPlayCtx = null, geminiPlayNode = null, geminiNextTime = 0, geminiActiveNodes = [];
 let geminiSpeakingActive = false, geminiSpeakingTailUntil = 0, geminiBargeHits = 0;
 let geminiUserRow = null, geminiAsstRow = null, geminiLastUserText = '';
@@ -92,8 +92,9 @@ async function init() {
   }
   renderAllPanels();
 
-  // Preload Live greeting audio silently + refresh telemetry, proactive check, wake sync
+  // Preload Live greeting audio & warm up ROYALTY Live + STT connections immediately on boot
   prefetchLiveGreeting();
+  fetch('/api/live/warmup', { method: 'POST' }).catch(() => {});
   refreshTelemetry(false);
   setInterval(() => { if (!document.hidden) refreshTelemetry(false); }, 45000);
   setInterval(() => { if (!document.hidden) runProactiveCheck(false); }, 180000);
@@ -1210,19 +1211,22 @@ const _PLAY_WORKLET_CODE = `
 class RoyaltyPcmPlayer extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.cap = 24000 * 10;
+    this.cap = 24000 * 12;
     this.ring = new Float32Array(this.cap);
     this.rIdx = 0;
     this.wIdx = 0;
     this.count = 0;
+    this.frac = 0;
     this.primed = false;
     this.prebuffer = 1440; // 60ms @ 24kHz jitter cushion
+    this.step = 24000 / Math.max(8000, typeof sampleRate === 'number' ? sampleRate : 24000);
     this.port.onmessage = ev => {
       const m = ev.data;
       if (m && m.type === 'flush') {
         this.rIdx = 0;
         this.wIdx = 0;
         this.count = 0;
+        this.frac = 0;
         this.primed = false;
         return;
       }
@@ -1251,27 +1255,38 @@ class RoyaltyPcmPlayer extends AudioWorkletProcessor {
       }
       this.primed = true;
     }
-    if (this.count <= 0) {
+    if (this.count < 2) {
       out.fill(0);
       if (this.primed) {
         this.primed = false;
+        this.count = 0;
+        this.frac = 0;
         this.port.postMessage({ type: 'drained' });
       }
       return true;
     }
-    const take = Math.min(n, this.count);
-    for (let i = 0; i < take; i++) {
-      out[i] = this.ring[this.rIdx];
-      this.rIdx = (this.rIdx + 1) % this.cap;
+    const step = this.step;
+    let i = 0;
+    while (i < n && this.count >= 2) {
+      const s0 = this.ring[this.rIdx];
+      const s1 = this.ring[(this.rIdx + 1) % this.cap];
+      out[i++] = s0 + (s1 - s0) * this.frac;
+      this.frac += step;
+      while (this.frac >= 1.0 && this.count > 0) {
+        this.frac -= 1.0;
+        this.rIdx = (this.rIdx + 1) % this.cap;
+        this.count--;
+      }
     }
-    this.count -= take;
-    if (take < n) {
-      const last = take > 0 ? out[take - 1] : 0;
-      for (let i = take; i < n; i++) {
-        const fade = Math.max(0, 1 - (i - take + 1) / Math.max(1, n - take));
-        out[i] = last * fade * 0.4;
+    if (i < n) {
+      const last = i > 0 ? out[i - 1] : 0;
+      const rem = n - i;
+      for (let j = 0; j < rem; j++) {
+        out[i + j] = last * Math.max(0, 1 - (j + 1) / rem) * 0.4;
       }
       this.primed = false;
+      this.count = 0;
+      this.frac = 0;
       this.port.postMessage({ type: 'drained' });
     }
     return true;
@@ -1647,8 +1662,16 @@ async function startLiveConversation() {
       const netRms = Math.max(0, rms - liveNoiseFloor * 0.85);
       if (meter) meter.style.width = `${Math.min(100, Math.max(4, netRms * 2600))}%`;
 
-      // Clean continuous full-duplex 16kHz PCM stream (native WebRTC AEC+NS+AGC, zero word chopping)
-      if (geminiMode && geminiWs && geminiWs.readyState === WebSocket.OPEN && geminiLiveReady) {
+      if (geminiMode) {
+        const speakerActive = geminiSpeakingActive || (currentAudio && !currentAudio.paused) || performance.now() < geminiSpeakingTailUntil;
+        if (!geminiLiveReady || !geminiWs || geminiWs.readyState !== WebSocket.OPEN) {
+          // Buffer up to ~3.5s of user speech while WS finishes handshaking (unless local greeting is playing)
+          if (!speakerActive && rms >= Math.max(0.008, liveNoiseFloor * 2.2)) {
+            geminiPendingFrames.push(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, false, 1.0));
+            if (geminiPendingFrames.length > 110) geminiPendingFrames.shift();
+          }
+          return;
+        }
         if (liveCalFrames < 6) {
           liveCalFrames += 1;
           liveNoiseFloor = Math.max(0.002, Math.min(0.025, liveCalFrames === 1 ? rms : (liveNoiseFloor * 0.65 + rms * 0.35)));
@@ -1656,7 +1679,6 @@ async function startLiveConversation() {
           return;
         }
 
-        const speakerActive = geminiSpeakingActive || (currentAudio && !currentAudio.paused) || performance.now() < geminiSpeakingTailUntil;
         if (speakerActive) {
           const bargeThresh = Math.max(0.055, liveNoiseFloor * 4.2);
           if (rms >= bargeThresh) {
@@ -1685,12 +1707,9 @@ async function startLiveConversation() {
         } else if (livePhase === 'listening') {
           aurora.setVoiceLevel(Math.min(1, netRms * 22));
         }
-        // Stream continuous natural high-passed audio so server VAD catches every soft consonant & phrase
         geminiWs.send(_floatToPcm16Buffer(filtered, liveCtx.sampleRate, false, 1.0));
         return;
       }
-
-      if (geminiMode) return;
 
       // Legacy chunked fallback VAD (using 95Hz HPF audio)
       if (livePhase === 'listening') aurora.setVoiceLevel(Math.min(1, netRms * 22));
@@ -1812,6 +1831,7 @@ function _fallbackFromGeminiToLegacy(reason) {
   if (!liveActive) return;
   geminiMode = false;
   geminiLiveReady = false;
+  geminiPendingFrames = [];
   _flushGeminiPlayback();
   if (geminiWs) { try { geminiWs.close(); } catch (_) {} geminiWs = null; }
   document.getElementById('voiceHint').textContent = reason
@@ -1853,6 +1873,11 @@ function _connectGeminiLiveWs() {
       currentConvId = msg.conversation_id;
     } else if (msg.type === 'ready') {
       geminiLiveReady = true;
+      if (geminiPendingFrames.length && geminiWs && geminiWs.readyState === WebSocket.OPEN) {
+        while (geminiPendingFrames.length) {
+          geminiWs.send(geminiPendingFrames.shift());
+        }
+      }
       if (!isSpeaking) {
         setLivePhase('listening', 'ROYALTY Live · Listening...');
       }
@@ -2210,6 +2235,7 @@ async function stopLiveConversation() {
   _applyLiveMuteUI();
   geminiMode = false;
   geminiLiveReady = false;
+  geminiPendingFrames = [];
   geminiUserRow = null;
   geminiAsstRow = null;
   liveSpeechStarted = false;
@@ -3450,6 +3476,7 @@ function renderBrainsView() {
 
   <div class="card" style="margin-bottom:16px;">
     <div class="card-head"><span class="card-title">All Configured Providers (Key values are never shown)</span></div>
+    <div style="overflow-x:auto;">
     <table class="data-table">
       <thead><tr><th>Provider</th><th>Family</th><th>Model</th><th>Key</th><th>Status</th><th>Speed</th><th>Today</th><th>Limit</th></tr></thead>
       <tbody>${(u.providers || []).map(p => {
@@ -3469,6 +3496,7 @@ function renderBrainsView() {
         </tr>`;
       }).join('')}</tbody>
     </table>
+    </div>
   </div>
 
   <div class="card">
@@ -3856,11 +3884,11 @@ async function renderJobsView() {
       <span class="card-title">Autonomous Job Hunter, HR Email Finder &amp; Auto-Apply</span>
       <span class="mono" id="jobsStatusMsg" style="font-size:11.5px; color:var(--accent);">Ready</span>
     </div>
-    <div style="display:grid; grid-template-columns:2fr 1fr auto auto; gap:8px; align-items:center;">
-      <input id="jobsQueryInp" placeholder="Role / stack (e.g. AI Engineer, Python FastAPI Intern)" value="${esc(_jobsState.last_query || '')}"/>
-      <input id="jobsLocInp" placeholder="Location (e.g. Hyderabad / Remote)" />
-      <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px;"><input type="checkbox" id="jobsRemoteChk"/> Remote</label>
-      <button class="btn btn-primary" onclick="jobsSearch()">Find Jobs</button>
+    <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+      <input id="jobsQueryInp" style="flex:2 1 200px; min-width:0;" placeholder="Role / stack (e.g. AI Engineer, Python FastAPI Intern)" value="${esc(_jobsState.last_query || '')}"/>
+      <input id="jobsLocInp" style="flex:1 1 130px; min-width:0;" placeholder="Location (e.g. Hyderabad / Remote)" />
+      <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px; white-space:nowrap;"><input type="checkbox" id="jobsRemoteChk"/> Remote</label>
+      <button class="btn btn-primary" style="white-space:nowrap;" onclick="jobsSearch()">Find Jobs</button>
     </div>
   </div>
 

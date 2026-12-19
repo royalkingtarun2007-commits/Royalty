@@ -235,24 +235,38 @@ def _exec_ps(command):
 
 
 # ---------------- tools ----------------
-def laptop_status(**_):
-    """Return live CPU, RAM, battery, disk usage, uptime, and top processes."""
-    cpu = psutil.cpu_percent(interval=0.25)
+_TOP_PROCS_CACHE = {"ts": 0.0, "data": []}
+try:
+    psutil.cpu_percent(interval=None)
+except Exception:
+    pass
+
+
+def laptop_status(include_processes=True, **_):
+    """Return live CPU, RAM, battery, disk usage, uptime, and top processes in milliseconds."""
+    cpu = psutil.cpu_percent(interval=None)
+    if cpu == 0.0:
+        cpu = psutil.cpu_percent(interval=0.05)
     vm = psutil.virtual_memory()
     disk = psutil.disk_usage(os.path.splitdrive(HERE)[0] + os.sep)
     bat = psutil.sensors_battery()
     boot = datetime.datetime.fromtimestamp(psutil.boot_time())
     uptime_hrs = round((datetime.datetime.now() - boot).total_seconds() / 3600, 1)
 
-    procs = []
-    for p in psutil.process_iter(["name", "memory_info"]):
-        try:
-            mem_mb = (p.info["memory_info"].rss or 0) / (1024 * 1024)
-            procs.append((mem_mb, p.info["name"]))
-        except Exception:
-            continue
-    procs.sort(reverse=True)
-    top = [{"name": n, "ram_mb": round(m, 1)} for m, n in procs[:6]]
+    now = time.time()
+    if include_processes and (now - _TOP_PROCS_CACHE["ts"] > 12.0 or not _TOP_PROCS_CACHE["data"]):
+        procs = []
+        for p in psutil.process_iter(["name", "memory_info"]):
+            try:
+                mi = p.info.get("memory_info")
+                mem_mb = ((mi.rss if mi else 0) or 0) / (1024 * 1024)
+                procs.append((mem_mb, p.info.get("name") or ""))
+            except Exception:
+                continue
+        procs.sort(reverse=True)
+        _TOP_PROCS_CACHE["data"] = [{"name": n, "ram_mb": round(m, 1)} for m, n in procs[:6]]
+        _TOP_PROCS_CACHE["ts"] = now
+    top = list(_TOP_PROCS_CACHE["data"])
 
     return {
         "status": "ok",

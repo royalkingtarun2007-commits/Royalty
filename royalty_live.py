@@ -50,6 +50,7 @@ def resolve_live_voice(cfg: dict) -> str:
 
 _LIVE_SKIP_TOOLS = {"search_jobs"}
 _CLIENT_CACHE = {"key": "", "client": None}
+_CACHED_TOOL_PACK = None
 
 
 def _get_live_client(api_key: str):
@@ -79,6 +80,21 @@ def gemini_tool_declarations():
     return decls
 
 
+def _get_cached_tools():
+    global _CACHED_TOOL_PACK
+    if _CACHED_TOOL_PACK is None:
+        _CACHED_TOOL_PACK = [types.Tool(function_declarations=gemini_tool_declarations())]
+    return _CACHED_TOOL_PACK
+
+
+def prewarm_live_client():
+    """Pre-initialize Gemini client and cached tool declarations so Live connect is instant."""
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if api_key:
+        _get_live_client(api_key)
+    _get_cached_tools()
+
+
 def _build_live_config(cfg: dict) -> types.LiveConnectConfig:
     vname = resolve_live_voice(cfg)
     return types.LiveConnectConfig(
@@ -106,7 +122,7 @@ def _build_live_config(cfg: dict) -> types.LiveConnectConfig:
         context_window_compression=types.ContextWindowCompressionConfig(
             sliding_window=types.SlidingWindow()
         ),
-        tools=[types.Tool(function_declarations=gemini_tool_declarations())],
+        tools=_get_cached_tools(),
     )
 
 

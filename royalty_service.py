@@ -107,7 +107,7 @@ class KBDLLHOOKSTRUCT(ctypes.Structure):
 class KeySequenceMatcher:
     """Ephemeral in-memory rolling buffer detecting a secret typed passphrase without logging keys."""
 
-    def __init__(self, target: str = SECRET_TRIGGER, idle_reset_sec: float = 2.5):
+    def __init__(self, target: str = SECRET_TRIGGER, idle_reset_sec: float = 3.5):
         self.target = target.lower()
         self.idle_reset_sec = idle_reset_sec
         self._buf: deque[str] = deque(maxlen=len(self.target))
@@ -123,6 +123,8 @@ class KeySequenceMatcher:
         self._last_ts = ts
 
         if not ch or len(ch) != 1 or not ch.isalpha():
+            if ch in (" ", "\t", "\n", "\r") or (ch and not ch.isalnum()):
+                return False
             self._buf.clear()
             return False
 
@@ -424,6 +426,7 @@ def _hotkey_loop():
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
     _hotkey_thread_id = kernel32.GetCurrentThreadId()
+    WM_WAKE_TRIGGER = 0x8001  # WM_APP + 1
 
     # Proper 64-bit pointer signatures for Windows hooks
     HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
@@ -433,33 +436,47 @@ def _hotkey_loop():
     user32.CallNextHookEx.restype = LRESULT
     user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
     user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+    user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostThreadMessageW.restype = wintypes.BOOL
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 
     def _low_level_kb(nCode, wParam, lParam):
         if nCode >= 0 and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
             kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
             if not (kb.flags & LLKHF_INJECTED):
-                ctrl_down = (user32.GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0
-                alt_down = (user32.GetAsyncKeyState(VK_MENU) & 0x8000) != 0
-                win_down = ((user32.GetAsyncKeyState(VK_LWIN) | user32.GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0
-                if ctrl_down or alt_down or win_down:
-                    _sequence_matcher.reset()
-                elif 0x41 <= kb.vkCode <= 0x5A:
-                    if _sequence_matcher.feed(chr(kb.vkCode)):
-                        trigger_wake_listen()
-                elif kb.vkCode not in (VK_SHIFT, 0xA0, 0xA1):
+                vk = kb.vkCode
+                if 0x41 <= vk <= 0x5A:
+                    ctrl_down = (user32.GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0
+                    alt_down = (user32.GetAsyncKeyState(VK_MENU) & 0x8000) != 0
+                    win_down = ((user32.GetAsyncKeyState(VK_LWIN) | user32.GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0
+                    if ctrl_down or alt_down or win_down:
+                        _sequence_matcher.reset()
+                    elif _sequence_matcher.feed(chr(vk)):
+                        # Post asynchronously back to message loop (<2us in hook) so Windows never times out the LL hook
+                        user32.PostThreadMessageW(_hotkey_thread_id, WM_WAKE_TRIGGER, 0, 0)
+                elif vk not in (VK_SHIFT, 0xA0, 0xA1, 0x14):  # Ignore Shift & CapsLock transitions
                     _sequence_matcher.reset()
         return user32.CallNextHookEx(_hook_handle, nCode, wParam, lParam)
 
     _hook_proc_ref = HOOKPROC(_low_level_kb)
-    _hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, _hook_proc_ref, None, 0)
+    h_mod = kernel32.GetModuleHandleW(None)
+    _hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, _hook_proc_ref, h_mod, 0)
+    if not _hook_handle:
+        _hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, _hook_proc_ref, None, 0)
+    print(f"[ROYALTY] Keyboard hook armed (handle={bool(_hook_handle)})", flush=True)
 
-    user32.RegisterHotKey(None, HOTKEY_PRIMARY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE)
-    user32.RegisterHotKey(None, HOTKEY_ALT_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_R)
+    hk1 = user32.RegisterHotKey(None, HOTKEY_PRIMARY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE)
+    hk2 = user32.RegisterHotKey(None, HOTKEY_ALT_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_R)
+    print(f"[ROYALTY] Backup hotkeys armed (Ctrl+Alt+Space={bool(hk1)}, Ctrl+Shift+R={bool(hk2)})", flush=True)
 
     msg = wintypes.MSG()
     try:
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            if msg.message == WM_HOTKEY and msg.wParam in (HOTKEY_PRIMARY_ID, HOTKEY_ALT_ID):
+            if msg.message == WM_WAKE_TRIGGER or (
+                msg.message == WM_HOTKEY and msg.wParam in (HOTKEY_PRIMARY_ID, HOTKEY_ALT_ID)
+            ):
+                print("[ROYALTY] Wake trigger received -> launching HUD", flush=True)
                 trigger_wake_listen()
     finally:
         if _hook_handle:
@@ -510,6 +527,7 @@ def run_service():
 
     _ensure_server_running()
     threading.Thread(target=_hotkey_loop, daemon=True, name="RoyaltyHotkeys").start()
+    threading.Thread(target=voice.warmup_connections, daemon=True, name="RoyaltyWarmup").start()
 
     menu = pystray.Menu(
         pystray.MenuItem("Open ROYALTY Full Screen", lambda icon, item: open_royalty_window(fullscreen=True), default=True),

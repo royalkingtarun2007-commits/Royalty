@@ -307,6 +307,7 @@ window.RoyaltyGraphics = (() => {
       this.canvas.height = Math.floor(this.h * scale);
       this.ctx.setTransform(scale, 0, 0, scale, 0, 0);
       this._buildTerrainCache(this.w, this.h);
+      this.sceneCaches = {};
       if (this.staticMode) this.drawFrame(0);
     }
 
@@ -359,7 +360,7 @@ window.RoyaltyGraphics = (() => {
     }
 
     _getSceneTex(name) {
-      const key = `${name}_${this.light ? 'L' : 'D'}`;
+      const key = `${name}_${this.light ? 'L' : 'D'}_${Math.min(1920, this.w)}`;
       if (this.sceneCaches[key]) return this.sceneCaches[key];
       let tex = null;
       if (name === 'nature') tex = this._buildNatureSceneCache(this.light);
@@ -370,71 +371,100 @@ window.RoyaltyGraphics = (() => {
       return tex;
     }
 
+    _drawPineTreeRow(ctx, W, H, baseY, amp, seed, count, minH, maxH, fillCol) {
+      // Crisp individual layered conifer silhouettes across mountain ridgelines
+      ctx.fillStyle = fillCol;
+      for (let i = 0; i < count; i++) {
+        const u = (i + hash2(i, seed) * 0.6) / count;
+        const x = u * W;
+        const roll = fbm(u * 3.8 + seed, seed * 0.6, 4);
+        const peak = 1 - Math.abs(fbm(u * 7.6 + seed * 1.4, 1.3, 3) * 2 - 1);
+        const groundY = H * (baseY - (roll * 0.6 + peak * 0.4 - 0.35) * amp);
+        const th = H * (minH + hash2(i * 2.7, seed) * (maxH - minH));
+        const tw = th * (0.28 + hash2(i * 4.1, seed) * 0.14);
+        const topY = groundY - th;
+        ctx.beginPath();
+        ctx.moveTo(x, topY);
+        ctx.lineTo(x + tw * 0.42, topY + th * 0.36);
+        ctx.lineTo(x + tw * 0.22, topY + th * 0.36);
+        ctx.lineTo(x + tw * 0.72, topY + th * 0.70);
+        ctx.lineTo(x + tw * 0.44, topY + th * 0.70);
+        ctx.lineTo(x + tw, groundY + 6);
+        ctx.lineTo(x - tw, groundY + 6);
+        ctx.lineTo(x - tw * 0.44, topY + th * 0.70);
+        ctx.lineTo(x - tw * 0.72, topY + th * 0.70);
+        ctx.lineTo(x - tw * 0.22, topY + th * 0.36);
+        ctx.lineTo(x - tw * 0.42, topY + th * 0.36);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
     _buildNatureSceneCache(isLight) {
-      const W = 800, H = 480;
-      const c = document.createElement('canvas');
-      c.width = W; c.height = H;
-      const ctx = c.getContext('2d');
-      const img = ctx.createImageData(W, H);
+      // Soft atmospheric sky + volumetric forest light beams in smooth lower res, composited onto crisp native canvas!
+      const sW = 720, sH = 420;
+      const skyC = document.createElement('canvas');
+      skyC.width = sW; skyC.height = sH;
+      const sctx = skyC.getContext('2d');
+      const img = sctx.createImageData(sW, sH);
       const d = img.data;
-
-      // Pixel-by-pixel volumetric rainforest canopy light + aerial mountain valley haze
-      for (let y = 0; y < H; y++) {
-        const ny = y / H;
-        for (let x = 0; x < W; x++) {
-          const nx = x / W;
-          const sunSpot = Math.exp(-((nx - 0.72) ** 2 * 3.8 + (ny - 0.14) ** 2 * 6.5));
+      for (let y = 0; y < sH; y++) {
+        const ny = y / sH;
+        for (let x = 0; x < sW; x++) {
+          const nx = x / sW;
+          const sunSpot = Math.exp(-((nx - 0.70) ** 2 * 4.2 + (ny - 0.16) ** 2 * 6.8));
           const warp = fbm(nx * 3.4 + 1.2, ny * 3.1 + 0.8, 3);
-          const canopyCloud = fbm(nx * 5.2 + warp * 1.1, ny * 4.4 - warp * 0.8, 4);
-          const beamRay = Math.pow(Math.max(0, 1 - Math.abs(fbm((nx - ny * 0.35) * 9.5 + 2.1, ny * 2.2, 3) * 2 - 1)), 2.2);
-          const fogBand = Math.exp(-((ny - 0.64) ** 2) * 18.0) * (0.45 + 0.55 * canopyCloud);
-
+          const cloud = fbm(nx * 5.2 + warp * 1.1, ny * 4.4 - warp * 0.8, 4);
+          const fog = Math.exp(-((ny - 0.62) ** 2) * 16.0) * (0.4 + 0.6 * cloud);
           let r, g, b;
           if (isLight) {
-            r = 228 - ny * 44 + sunSpot * 26 + beamRay * 18 + fogBand * 16;
-            g = 240 - ny * 28 + sunSpot * 20 + beamRay * 20 + fogBand * 18;
-            b = 226 - ny * 38 + sunSpot * 6 + beamRay * 10 + fogBand * 14;
+            r = 228 - ny * 38 + sunSpot * 26 + fog * 16 + cloud * 10;
+            g = 240 - ny * 24 + sunSpot * 22 + fog * 18 + cloud * 10;
+            b = 226 - ny * 34 + sunSpot * 8 + fog * 14 + cloud * 8;
           } else {
-            const lift = sunSpot * 0.45 + beamRay * (1 - ny * 0.7) * 0.28 + canopyCloud * 0.22;
-            r = 4 + lift * 22 + fogBand * 24;
-            g = 14 + lift * 52 + fogBand * 44;
-            b = 10 + lift * 36 + fogBand * 30;
+            const lift = sunSpot * 0.55 + cloud * 0.25;
+            r = 4 + lift * 22 + fog * 22;
+            g = 15 + lift * 58 + fog * 46;
+            b = 11 + lift * 38 + fog * 32;
           }
-          const idx = (y * W + x) * 4;
+          const idx = (y * sW + x) * 4;
           d[idx] = Math.max(0, Math.min(255, r));
           d[idx + 1] = Math.max(0, Math.min(255, g));
           d[idx + 2] = Math.max(0, Math.min(255, b));
           d[idx + 3] = 255;
         }
       }
-      ctx.putImageData(img, 0, 0);
+      sctx.putImageData(img, 0, 0);
 
-      // 4 receding alpine ridges with atmospheric perspective + detailed conifer silhouettes
+      // Render razor-sharp multi-plane ridges & conifers at native viewport resolution
+      const W = Math.min(1920, Math.max(960, Math.floor(this.w)));
+      const H = Math.min(1080, Math.max(540, Math.floor(this.h)));
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(skyC, 0, 0, W, H);
+
       const layers = isLight
         ? [
-            { seed: 3.1, baseY: 0.56, amp: 0.16, pineDensity: 0, fill0: 'rgba(136,168,144,0.68)', fill1: 'rgba(186,208,190,0.92)', rim: 'rgba(255,244,210,0.45)' },
-            { seed: 7.9, baseY: 0.67, amp: 0.14, pineDensity: 0.45, fill0: 'rgba(84,122,94,0.84)', fill1: 'rgba(116,154,124,0.96)', rim: 'rgba(235,240,200,0.32)' },
-            { seed: 13.7, baseY: 0.77, amp: 0.11, pineDensity: 0.9, fill0: 'rgba(42,76,54,0.94)', fill1: 'rgba(58,96,68,0.98)', rim: 'rgba(185,222,188,0.22)' },
-            { seed: 19.4, baseY: 0.88, amp: 0.08, pineDensity: 1.35, fill0: 'rgba(18,38,26,0.98)', fill1: 'rgba(12,26,18,1)', rim: 'rgba(124,212,160,0.18)' },
+            { seed: 3.1, baseY: 0.56, amp: 0.16, trees: 0, fill0: 'rgba(132,164,140,0.72)', fill1: 'rgba(188,210,192,0.92)', rim: 'rgba(255,244,210,0.55)' },
+            { seed: 7.9, baseY: 0.68, amp: 0.14, trees: 75, tCol: '#416B4F', tMin: 0.02, tMax: 0.048, fill0: 'rgba(72,114,84,0.88)', fill1: 'rgba(104,146,114,0.96)', rim: 'rgba(235,242,204,0.34)' },
+            { seed: 13.7, baseY: 0.79, amp: 0.11, trees: 65, tCol: '#20422D', tMin: 0.032, tMax: 0.072, fill0: 'rgba(32,66,45,0.96)', fill1: 'rgba(46,84,58,0.98)', rim: 'rgba(190,226,192,0.24)' },
+            { seed: 19.4, baseY: 0.90, amp: 0.07, trees: 46, tCol: '#0D2116', tMin: 0.045, tMax: 0.10, fill0: 'rgba(13,33,22,0.99)', fill1: 'rgba(8,20,14,1)', rim: 'rgba(124,212,160,0.18)' },
           ]
         : [
-            { seed: 3.1, baseY: 0.55, amp: 0.16, pineDensity: 0, fill0: 'rgba(14,42,29,0.75)', fill1: 'rgba(7,24,17,0.92)', rim: 'rgba(148,228,184,0.18)' },
-            { seed: 7.9, baseY: 0.66, amp: 0.14, pineDensity: 0.45, fill0: 'rgba(10,32,22,0.88)', fill1: 'rgba(5,19,13,0.96)', rim: 'rgba(136,216,170,0.20)' },
-            { seed: 13.7, baseY: 0.77, amp: 0.11, pineDensity: 0.9, fill0: 'rgba(6,21,15,0.96)', fill1: 'rgba(3,12,8,0.99)', rim: 'rgba(124,212,160,0.22)' },
-            { seed: 19.4, baseY: 0.88, amp: 0.075, pineDensity: 1.35, fill0: 'rgba(3,11,8,0.99)', fill1: 'rgba(2,7,5,1)', rim: 'rgba(124,212,160,0.14)' },
+            { seed: 3.1, baseY: 0.56, amp: 0.16, trees: 0, fill0: 'rgba(15,44,30,0.78)', fill1: 'rgba(7,24,17,0.94)', rim: 'rgba(148,228,184,0.22)' },
+            { seed: 7.9, baseY: 0.68, amp: 0.14, trees: 75, tCol: '#0B2418', tMin: 0.02, tMax: 0.048, fill0: 'rgba(10,34,23,0.92)', fill1: 'rgba(5,19,13,0.97)', rim: 'rgba(136,216,170,0.20)' },
+            { seed: 13.7, baseY: 0.79, amp: 0.11, trees: 65, tCol: '#06160E', tMin: 0.032, tMax: 0.072, fill0: 'rgba(6,22,15,0.97)', fill1: 'rgba(3,12,8,0.99)', rim: 'rgba(124,212,160,0.22)' },
+            { seed: 19.4, baseY: 0.90, amp: 0.07, trees: 46, tCol: '#020906', tMin: 0.045, tMax: 0.10, fill0: 'rgba(2,10,7,0.99)', fill1: 'rgba(1,5,3,1)', rim: 'rgba(124,212,160,0.14)' },
           ];
 
       layers.forEach(L => {
         const pts = [];
-        for (let i = 0; i <= 260; i++) {
-          const u = i / 260;
+        for (let i = 0; i <= 320; i++) {
+          const u = i / 320;
           const rNoise = fbm(u * 3.8 + L.seed, L.seed * 0.6, 4);
           const peak = 1 - Math.abs(fbm(u * 7.6 + L.seed * 1.4, 1.3, 3) * 2 - 1);
-          const pineJitter = L.pineDensity > 0
-            ? (hash2(i * 1.7, L.seed) > 0.35 ? (0.014 + hash2(i * 3.1, L.seed * 2) * 0.026) * L.pineDensity : 0)
-            : 0;
-          const y = H * (L.baseY - (rNoise * 0.6 + peak * 0.4 - 0.35) * L.amp - pineJitter);
-          pts.push([u * W, Math.max(20, Math.min(H - 2, y))]);
+          pts.push([u * W, Math.max(20, Math.min(H - 2, H * (L.baseY - (rNoise * 0.6 + peak * 0.4 - 0.35) * L.amp)))]);
         }
         ctx.beginPath();
         ctx.moveTo(0, H);
@@ -447,85 +477,84 @@ window.RoyaltyGraphics = (() => {
         ctx.fillStyle = lg;
         ctx.fill();
 
-        // Atmospheric crest light rim
+        if (L.trees) {
+          this._drawPineTreeRow(ctx, W, H, L.baseY, L.amp, L.seed, L.trees, L.tMin, L.tMax, L.tCol);
+        }
+
         ctx.beginPath();
         pts.forEach(([px, py], idx) => (idx === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
         ctx.strokeStyle = L.rim;
         ctx.lineWidth = 1.1;
         ctx.stroke();
 
-        // Soft valley mist wash at bottom of distant ridge
-        if (L.pineDensity < 1) {
-          const mg = ctx.createLinearGradient(0, H * (L.baseY - 0.02), 0, H * (L.baseY + 0.14));
-          mg.addColorStop(0, 'rgba(0,0,0,0)');
-          mg.addColorStop(0.5, isLight ? 'rgba(232,242,232,0.34)' : 'rgba(62,118,88,0.16)');
-          mg.addColorStop(1, 'rgba(0,0,0,0)');
-          ctx.fillStyle = mg;
-          ctx.fillRect(0, H * (L.baseY - 0.02), W, H * 0.16);
-        }
+        const mg = ctx.createLinearGradient(0, H * (L.baseY - 0.01), 0, H * (L.baseY + 0.14));
+        mg.addColorStop(0, 'rgba(0,0,0,0)');
+        mg.addColorStop(0.5, isLight ? 'rgba(232,244,234,0.34)' : 'rgba(54,112,84,0.16)');
+        mg.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = mg;
+        ctx.fillRect(0, H * (L.baseY - 0.01), W, H * 0.15);
       });
-
       return c;
     }
 
     _buildOceanSceneCache(isLight) {
-      const W = 760, H = 450;
-      const c = document.createElement('canvas');
-      c.width = W; c.height = H;
-      const ctx = c.getContext('2d');
-      const img = ctx.createImageData(W, H);
+      const sW = 720, sH = 420;
+      const skyC = document.createElement('canvas');
+      skyC.width = sW; skyC.height = sH;
+      const sctx = skyC.getContext('2d');
+      const img = sctx.createImageData(sW, sH);
       const d = img.data;
-
-      // Pixel-by-pixel optical underwater caustic mesh + deep depth gradient
-      for (let y = 0; y < H; y++) {
-        const ny = y / H;
-        for (let x = 0; x < W; x++) {
-          const nx = x / W;
-          const surfGlow = Math.exp(-((nx - 0.56) ** 2 * 3.2 + ny ** 2 * 4.5));
+      for (let y = 0; y < sH; y++) {
+        const ny = y / sH;
+        for (let x = 0; x < sW; x++) {
+          const nx = x / sW;
+          const surfGlow = Math.exp(-((nx - 0.56) ** 2 * 3.4 + (ny - 0.04) ** 2 * 4.8));
           const warp = fbm(nx * 4.2 + 0.9, ny * 3.8 + 1.7, 3);
-          // Genuine dual-noise ridged optical water caustics strongest in upper 65%
           const f1 = fbm(nx * 8.4 + warp * 1.4, ny * 6.5 + 0.4, 4);
           const f2 = fbm(nx * 8.4 - warp * 1.1 + 3.7, ny * 6.5 + 2.1, 4);
-          const caustic = Math.pow(Math.max(0, 1 - Math.abs(f1 - f2) * 5.2), 2.4) * Math.max(0.08, 1 - ny * 1.18);
-          const depthNoise = fbm(nx * 3.1, ny * 3.1, 3);
-
+          const caustic = Math.pow(Math.max(0, 1 - Math.abs(f1 - f2) * 5.2), 2.4) * Math.max(0.08, 1 - ny * 1.15);
           let r, g, b;
           if (isLight) {
-            r = 224 - ny * 98 + surfGlow * 32 + caustic * 62 + depthNoise * 12;
-            g = 244 - ny * 64 + surfGlow * 22 + caustic * 78 + depthNoise * 14;
-            b = 250 - ny * 38 + surfGlow * 14 + caustic * 64 + depthNoise * 10;
+            r = 224 - ny * 98 + surfGlow * 34 + caustic * 64;
+            g = 244 - ny * 64 + surfGlow * 24 + caustic * 80;
+            b = 250 - ny * 38 + surfGlow * 14 + caustic * 68;
           } else {
-            r = 3 + ny * 2 + surfGlow * 24 + caustic * 44 + depthNoise * 6;
-            g = 24 - ny * 16 + surfGlow * 76 + caustic * 124 + depthNoise * 14;
-            b = 46 - ny * 26 + surfGlow * 112 + caustic * 155 + depthNoise * 22;
+            r = 3 + ny * 2 + surfGlow * 26 + caustic * 46;
+            g = 25 - ny * 16 + surfGlow * 78 + caustic * 128;
+            b = 48 - ny * 26 + surfGlow * 116 + caustic * 162;
           }
-          const idx = (y * W + x) * 4;
+          const idx = (y * sW + x) * 4;
           d[idx] = Math.max(0, Math.min(255, r));
           d[idx + 1] = Math.max(0, Math.min(255, g));
           d[idx + 2] = Math.max(0, Math.min(255, b));
           d[idx + 3] = 255;
         }
       }
-      ctx.putImageData(img, 0, 0);
+      sctx.putImageData(img, 0, 0);
 
-      // Textured volcanic underwater trench / seabed ridges along the horizon floor
+      const W = Math.min(1920, Math.max(960, Math.floor(this.w)));
+      const H = Math.min(1080, Math.max(540, Math.floor(this.h)));
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(skyC, 0, 0, W, H);
+
       const ridges = isLight
         ? [
-            { seed: 4.1, baseY: 0.78, amp: 0.14, col0: 'rgba(64,132,158,0.52)', col1: 'rgba(42,108,136,0.82)', rim: 'rgba(205,244,255,0.45)' },
-            { seed: 11.4, baseY: 0.87, amp: 0.11, col0: 'rgba(24,84,112,0.82)', col1: 'rgba(14,56,78,0.96)', rim: 'rgba(130,224,248,0.34)' },
+            { seed: 4.1, baseY: 0.78, amp: 0.14, col0: 'rgba(64,132,158,0.52)', col1: 'rgba(42,108,136,0.84)', rim: 'rgba(205,244,255,0.48)' },
+            { seed: 11.4, baseY: 0.88, amp: 0.11, col0: 'rgba(24,84,112,0.86)', col1: 'rgba(14,56,78,0.97)', rim: 'rgba(130,224,248,0.36)' },
           ]
         : [
-            { seed: 4.1, baseY: 0.76, amp: 0.15, col0: 'rgba(8,40,62,0.72)', col1: 'rgba(3,18,32,0.94)', rim: 'rgba(104,200,232,0.28)' },
-            { seed: 11.4, baseY: 0.87, amp: 0.11, col0: 'rgba(4,20,34,0.92)', col1: 'rgba(2,8,15,1)', rim: 'rgba(128,226,255,0.22)' },
+            { seed: 4.1, baseY: 0.76, amp: 0.15, col0: 'rgba(8,40,62,0.74)', col1: 'rgba(3,18,32,0.95)', rim: 'rgba(104,200,232,0.30)' },
+            { seed: 11.4, baseY: 0.88, amp: 0.11, col0: 'rgba(4,20,34,0.94)', col1: 'rgba(2,8,15,1)', rim: 'rgba(128,226,255,0.24)' },
           ];
       ridges.forEach(L => {
         const pts = [];
-        for (let i = 0; i <= 220; i++) {
-          const u = i / 220;
+        for (let i = 0; i <= 280; i++) {
+          const u = i / 280;
           const roll = fbm(u * 4.5 + L.seed, L.seed, 4);
           const jag = 1 - Math.abs(fbm(u * 10.2 + L.seed * 1.7, 0.9, 3) * 2 - 1);
-          const y = H * (L.baseY - (roll * 0.55 + jag * 0.45 - 0.35) * L.amp);
-          pts.push([u * W, Math.max(40, Math.min(H - 2, y))]);
+          pts.push([u * W, Math.max(40, Math.min(H - 2, H * (L.baseY - (roll * 0.55 + jag * 0.45 - 0.35) * L.amp)))]);
         }
         ctx.beginPath();
         ctx.moveTo(0, H);
@@ -541,48 +570,42 @@ window.RoyaltyGraphics = (() => {
         ctx.beginPath();
         pts.forEach(([px, py], i) => (i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
         ctx.strokeStyle = L.rim;
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = 1.25;
         ctx.stroke();
       });
-
       return c;
     }
 
     _buildRoyalSceneCache(isLight) {
-      const W = 760, H = 450;
+      const sW = 800, sH = 460;
       const c = document.createElement('canvas');
-      c.width = W; c.height = H;
+      c.width = sW; c.height = sH;
       const ctx = c.getContext('2d');
-      const img = ctx.createImageData(W, H);
+      const img = ctx.createImageData(sW, sH);
       const d = img.data;
-
-      // Pixel-by-pixel Nero Marquina obsidian / Calacatta silk marble with molten 24k gold Kintsugi veins
-      for (let y = 0; y < H; y++) {
-        const ny = y / H;
-        for (let x = 0; x < W; x++) {
-          const nx = x / W;
-          const halo = Math.exp(-((nx - 0.56) ** 2 * 2.6 + (ny - 0.36) ** 2 * 3.4));
-          const warp = fbm(nx * 3.1 + 2.4, ny * 3.1 + 0.7, 4);
-          const veinBase = Math.sin((nx * 2.6 + ny * 1.4 + warp * 3.2) * Math.PI);
-          const goldVein = Math.exp(-Math.abs(veinBase) * 26.0) * (0.45 + 0.55 * fbm(nx * 11, ny * 11, 2));
-          const subVein = Math.exp(-Math.abs(fbm(nx * 6.5 - warp * 1.3, ny * 5.8 + 1.1, 4) * 2 - 1) * 18.0) * 0.45;
-          const stoneGrain = (fbm(nx * 12, ny * 12, 3) - 0.5) * 0.14;
-
+      for (let y = 0; y < sH; y++) {
+        const ny = y / sH;
+        for (let x = 0; x < sW; x++) {
+          const nx = x / sW;
+          const halo = Math.exp(-((nx - 0.56) ** 2 * 2.5 + (ny - 0.36) ** 2 * 3.2));
+          const warp = fbm(nx * 3.2 + 2.4, ny * 3.2 + 0.7, 4);
+          const veinBase = Math.sin((nx * 2.6 + ny * 1.4 + warp * 3.3) * Math.PI);
+          const goldVein = Math.exp(-Math.abs(veinBase) * 32.0) * (0.5 + 0.5 * fbm(nx * 13, ny * 13, 3));
+          const subVein = Math.exp(-Math.abs(fbm(nx * 7.2 - warp * 1.4, ny * 6.4 + 1.1, 4) * 2 - 1) * 22.0) * 0.5;
+          const stoneGrain = (fbm(nx * 14, ny * 14, 3) - 0.5) * 0.14;
           let r, g, b;
           if (isLight) {
-            // Alabaster Travertine & Champagne Gold Marble
-            const base = 242 - Math.abs(nx - 0.5) * 18 - ny * 14 + halo * 12 + stoneGrain * 34;
+            const base = 242 - Math.abs(nx - 0.5) * 18 - ny * 14 + halo * 12 + stoneGrain * 30;
             r = base + goldVein * 28 - subVein * 14;
             g = base - 6 + goldVein * 12 - subVein * 18;
-            b = base - 20 - goldVein * 42 - subVein * 22;
+            b = base - 20 - goldVein * 44 - subVein * 22;
           } else {
-            // Obsidian Marble & Molten 24k Kintsugi Veins
-            const base = 8 + halo * 16 + stoneGrain * 26;
-            r = base * 1.05 + goldVein * 195 + subVein * 58;
-            g = base * 0.92 + goldVein * 148 + subVein * 42;
-            b = base * 0.98 + goldVein * 68 + subVein * 24;
+            const base = 8 + halo * 16 + stoneGrain * 24;
+            r = base * 1.05 + goldVein * 212 + subVein * 68;
+            g = base * 0.92 + goldVein * 162 + subVein * 48;
+            b = base * 0.98 + goldVein * 74 + subVein * 26;
           }
-          const idx = (y * W + x) * 4;
+          const idx = (y * sW + x) * 4;
           d[idx] = Math.max(0, Math.min(255, r));
           d[idx + 1] = Math.max(0, Math.min(255, g));
           d[idx + 2] = Math.max(0, Math.min(255, b));
@@ -594,35 +617,41 @@ window.RoyaltyGraphics = (() => {
     }
 
     _buildCosmicLightCache() {
-      const W = 760, H = 450;
-      const c = document.createElement('canvas');
-      c.width = W; c.height = H;
-      const ctx = c.getContext('2d');
-      const img = ctx.createImageData(W, H);
+      const sW = 720, sH = 420;
+      const skyC = document.createElement('canvas');
+      skyC.width = sW; skyC.height = sH;
+      const sctx = skyC.getContext('2d');
+      const img = sctx.createImageData(sW, sH);
       const d = img.data;
-      for (let y = 0; y < H; y++) {
-        const ny = y / H;
-        for (let x = 0; x < W; x++) {
-          const nx = x / W;
+      for (let y = 0; y < sH; y++) {
+        const ny = y / sH;
+        for (let x = 0; x < sW; x++) {
+          const nx = x / sW;
           const sun = Math.exp(-((nx - 0.72) ** 2 * 3.8 + (ny - 0.22) ** 2 * 5.2));
           const cloud = Math.max(0, fbm(nx * 4.5 + 1.1, ny * 3.6 + 2.3, 4) - 0.42) * 1.6;
-          const idx = (y * W + x) * 4;
+          const idx = (y * sW + x) * 4;
           d[idx] = Math.min(255, 246 - ny * 24 + sun * 18 + cloud * 10);
           d[idx + 1] = Math.min(255, 241 - ny * 30 + sun * 12 + cloud * 9);
           d[idx + 2] = Math.min(255, 232 - ny * 36 + cloud * 8);
           d[idx + 3] = 255;
         }
       }
-      ctx.putImageData(img, 0, 0);
-      // 3 layered sunlit alpine ridges
+      sctx.putImageData(img, 0, 0);
+
+      const W = Math.min(1920, Math.max(960, Math.floor(this.w)));
+      const H = Math.min(1080, Math.max(540, Math.floor(this.h)));
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(skyC, 0, 0, W, H);
       [
         { seed: 2.3, baseY: 0.66, amp: 0.14, col0: 'rgba(196,184,166,0.58)', col1: 'rgba(218,208,194,0.88)', rim: 'rgba(255,244,218,0.65)' },
         { seed: 8.7, baseY: 0.77, amp: 0.12, col0: 'rgba(164,150,128,0.74)', col1: 'rgba(194,182,164,0.95)', rim: 'rgba(255,235,190,0.45)' },
         { seed: 14.2, baseY: 0.88, amp: 0.09, col0: 'rgba(128,114,94,0.88)', col1: 'rgba(154,140,118,0.98)', rim: 'rgba(242,208,142,0.38)' },
       ].forEach(L => {
         const pts = [];
-        for (let i = 0; i <= 200; i++) {
-          const u = i / 200;
+        for (let i = 0; i <= 260; i++) {
+          const u = i / 260;
           const roll = fbm(u * 3.8 + L.seed, L.seed * 0.5, 4);
           const peak = 1 - Math.abs(fbm(u * 7.2 + L.seed * 1.4, 0.7, 3) * 2 - 1);
           pts.push([u * W, H * (L.baseY - (roll * 0.55 + peak * 0.45 - 0.36) * L.amp)]);
@@ -640,7 +669,7 @@ window.RoyaltyGraphics = (() => {
         ctx.beginPath();
         pts.forEach(([px, py], idx) => (idx === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py)));
         ctx.strokeStyle = L.rim;
-        ctx.lineWidth = 1.1;
+        ctx.lineWidth = 1.2;
         ctx.stroke();
       });
       return c;
@@ -744,18 +773,39 @@ window.RoyaltyGraphics = (() => {
       }
       ctx.restore();
 
+      // Live animated specular caustic shimmer ribbons near the upper ocean surface
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let i = 0; i < 18; i++) {
+        const yFrac = 0.04 + (i / 18) * 0.24;
+        const py = yFrac * h + this.mySmooth * 6;
+        const sw = w * (0.06 + (1 - yFrac * 2) * 0.16);
+        const sx = w * (0.56 + Math.sin(t * 0.7 + i * 1.9) * 0.18) + this.mxSmooth * 12;
+        const a = (1 - yFrac * 3.2) * (0.12 + 0.08 * Math.sin(t * 1.4 + i));
+        if (a <= 0.01) continue;
+        ctx.strokeStyle = this.light
+          ? `rgba(255, 255, 255, ${(a * 1.4).toFixed(3)})`
+          : `rgba(148, 232, 255, ${a.toFixed(3)})`;
+        ctx.lineWidth = 1.1 + (1 - yFrac * 3);
+        ctx.beginPath();
+        ctx.moveTo(sx - sw * 0.5, py);
+        ctx.lineTo(sx + sw * 0.5, py);
+        ctx.stroke();
+      }
+      ctx.restore();
+
       // Gentle drifting seabed silt/caustic mist + rising glowing micro-bubbles
       if (this.mistTex) {
         ctx.save();
         ctx.globalCompositeOperation = 'screen';
-        ctx.globalAlpha = this.light ? 0.16 : 0.22;
+        ctx.globalAlpha = this.light ? 0.18 : 0.24;
         const mw = Math.max(w, 640);
         const drift = (((t * 11) % mw) + mw) % mw;
         ctx.drawImage(this.mistTex, -drift, h * 0.04, mw, h * 0.18);
         ctx.drawImage(this.mistTex, mw - drift, h * 0.04, mw, h * 0.18);
         ctx.restore();
       }
-      this._drawGlowMotes(ctx, w, h, t, dt, this.light ? 'teal' : 'aqua', this.light ? 0.40 : 0.62, 'bubble');
+      this._drawGlowMotes(ctx, w, h, t, dt, this.light ? 'teal' : 'aqua', this.light ? 0.44 : 0.68, 'bubble');
     }
 
     _drawRoyalScene(ctx, w, h, t, dt) {

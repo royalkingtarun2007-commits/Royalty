@@ -1,14 +1,10 @@
 """
-wake_hud.py — Ultra-Smooth Anti-Aliased 2x Supersampled Celestial Wake HUD for ROYALTY.
+wake_hud.py — Ultra-Fast 60 FPS Obsidian & Gold Wake HUD for ROYALTY.
 
 Triggered instantly when the user types "qwertyuiop" anywhere on Windows.
-Renders 2x-supersampled PIL RGBA graphics (radial bokeh halo, dual champagne-gold
-orbital waves, smooth anti-aliased rings, glowing 4-point celestial star, and drifting
-golden sparks) composited cleanly onto a native Windows 11 rounded-corner HUD.
-Hands foreground permission cleanly back to royalty_service.py on Arise.
-
-Outputs a single JSON line to stdout:
-    {"awoken": true, "command": "..."}   or   {"awoken": false, "command": ""}
+Opens immediately at full obsidian opacity (never stuck semi-transparent),
+renders smooth pre-baked anti-aliased glow orbs, fluid bezier/spline audio
+ribbons, rotating champagne orbital arcs, and bokeh dust at 60 FPS.
 """
 
 import ctypes
@@ -23,8 +19,6 @@ import threading
 import time
 import tkinter as tk
 import wave
-
-from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 WAKE_PROMPT = "Arise. Hey Arise. Arise, open VS Code. Arise, check my mail."
 _ARISE_TOKEN = r"(?:a\s+r[iy][sz]e|a\s+rice|a\s+rys[e]?|arr?ise|arice|aryse|arais|urise|erise)"
@@ -69,13 +63,13 @@ def _highpass_i16_chunk(arr_i16, state: list[float], sample_rate: int = 16000, c
 
 
 def play_chime():
-    """Play a soft celestial chime asynchronously so it never blocks HUD animation."""
+    """Play a soft celestial chime asynchronously without blocking HUD render."""
     def _beep():
         try:
             import winsound
 
-            winsound.Beep(784, 50)
-            winsound.Beep(1046, 75)
+            winsound.Beep(740, 45)
+            winsound.Beep(1046, 65)
         except Exception:
             pass
 
@@ -95,26 +89,61 @@ def _apply_win11_round_corners(root):
         pass
 
 
-def _build_glow_orb(size: int, rgb: tuple[int, int, int]) -> Image.Image:
-    """Pre-bake a smooth soft radial glow sprite."""
+def _build_glow_orb(size: int, rgb: tuple[int, int, int]):
+    """Pre-bake a smooth anti-aliased radial glow sprite (loaded lazily once at startup)."""
+    from PIL import Image, ImageDraw, ImageFilter
+
     im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     dr = ImageDraw.Draw(im)
     r, g, b = rgb
-    steps = 18
+    steps = 16
     cx = cy = size / 2.0
     for i in range(steps, 0, -1):
         frac = i / steps
-        rad = frac * (size * 0.48)
-        alpha = int(14 * (1.0 - frac) ** 2 + 2)
+        rad = frac * (size * 0.46)
+        alpha = int(18 * (1.0 - frac) ** 1.9 + 2)
         dr.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=(r, g, b, alpha))
-    return im.filter(ImageFilter.GaussianBlur(radius=max(2, size // 12)))
+    return im.filter(ImageFilter.GaussianBlur(radius=max(2, size // 10)))
+
+
+def _build_core_emblem_sprite(size: int = 128):
+    """Pre-bake a crisp 2x supersampled glowing 4-point celestial star sprite."""
+    from PIL import Image, ImageDraw, ImageFilter, ImageTk
+
+    ss = size * 2
+    im = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(im)
+    cx = cy = ss * 0.5
+    for rad, a in ((ss * 0.42, 34), (ss * 0.28, 72)):
+        dr.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=(223, 185, 110, a))
+    im = im.filter(ImageFilter.GaussianBlur(radius=14))
+    dr2 = ImageDraw.Draw(im)
+    # Concentric chamfered luxury emblem + sharp 4-point star
+    s = ss * 0.19
+    m = s * 0.21
+    star = [
+        (cx, cy - s), (cx + m, cy - m), (cx + s, cy), (cx + m, cy + m),
+        (cx, cy + s), (cx - m, cy + m), (cx - s, cy), (cx - m, cy - m),
+    ]
+    dr2.polygon(star, fill=(255, 242, 206, 255))
+    down = im.resize((size, size), Image.Resampling.LANCZOS)
+    return ImageTk.PhotoImage(down)
+
+
+def _build_halo_backdrop(w: int, h: int):
+    """Pre-bake the warm champagne radial glow onto solid #070910 obsidian backdrop."""
+    from PIL import Image, ImageTk
+
+    bg = Image.new("RGBA", (w, h), (7, 9, 16, 255))
+    halo = _build_glow_orb(min(w, h) + 80, (223, 185, 110))
+    bg.alpha_composite(halo, ((w - halo.width) // 2, (h - halo.height) // 2))
+    return ImageTk.PhotoImage(bg)
 
 
 class WakeHUD:
-    """Floating anti-aliased Obsidian & Champagne-Gold Wake HUD listening for 'Arise'."""
+    """Solid Obsidian & Champagne-Gold Wake HUD running cleanly at 60 FPS."""
 
-    W_DISP, H_DISP = 468, 140
-    SS = 2  # 2x supersampling for silky crisp anti-aliased arcs, curves & particles
+    W_DISP, H_DISP = 472, 146
 
     def __init__(self):
         self.result = {"awoken": False, "command": ""}
@@ -126,41 +155,44 @@ class WakeHUD:
         self.confirmed = False
         self.confirm_anim = 0.0
         self.closing = False
-        self.alpha = 0.0
         self._last_heard = ""
-        self._photo = None
+        self._sprites_ready = False
+        self._bg_photo = None
+        self._star_photo = None
+        self._spark_photos = []
 
         self.root = tk.Tk()
         self.root.title("ROYALTY — Say Arise")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
+        # Always solid high opacity immediately — never get stuck semi-transparent!
         try:
-            self.root.attributes("-alpha", 0.02)
+            self.root.attributes("-alpha", 0.98)
         except Exception:
             pass
-        self.root.configure(bg="#3E311B")
+        self.root.configure(bg="#B8934A")  # Refined metallic gold hairline border
 
-        w, h = 508, 316
+        w, h = 514, 326
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         x = max(0, (sw - w) // 2)
         y = max(0, (sh - h) // 2 - 28)
         self.root.geometry(f"{w}x{h}+{x}+{y}")
 
-        self.frame = tk.Frame(self.root, bg="#05060C")
+        self.frame = tk.Frame(self.root, bg="#070910")
         self.frame.pack(fill="both", expand=True, padx=1, pady=1)
 
         self.header = tk.Label(
             self.frame,
             text="R  O  Y  A  L  T  Y",
             fg="#E4C178",
-            bg="#05060C",
+            bg="#070910",
             font=("Georgia", 10, "bold"),
         )
         self.header.pack(pady=(16, 2))
 
         self.canvas = tk.Canvas(
-            self.frame, width=self.W_DISP, height=self.H_DISP, bg="#05060C", highlightthickness=0
+            self.frame, width=self.W_DISP, height=self.H_DISP, bg="#070910", highlightthickness=0
         )
         self.canvas.pack()
 
@@ -168,7 +200,7 @@ class WakeHUD:
             self.frame,
             text='Say "Arise"',
             fg="#F8F3E8",
-            bg="#05060C",
+            bg="#070910",
             font=("Georgia", 21),
         )
         self.title_lbl.pack(pady=(2, 2))
@@ -176,26 +208,26 @@ class WakeHUD:
         self.sub_lbl = tk.Label(
             self.frame,
             text="Listening quietly — speak 'Arise' or 'Arise + command'",
-            fg="#919AB0",
-            bg="#05060C",
+            fg="#959EB4",
+            bg="#070910",
             font=("Segoe UI", 9),
         )
         self.sub_lbl.pack(pady=(0, 10))
 
-        btn_row = tk.Frame(self.frame, bg="#05060C")
+        btn_row = tk.Frame(self.frame, bg="#070910")
         btn_row.pack(pady=(0, 16))
 
         self.awaken_btn = tk.Button(
             btn_row,
             text="Awaken Now",
             command=self._manual_awaken,
-            bg="#171A25",
+            bg="#171B26",
             fg="#F6D58E",
-            activebackground="#25293A",
+            activebackground="#272D40",
             activeforeground="#FFF7DE",
             relief="flat",
             bd=0,
-            padx=18,
+            padx=20,
             pady=6,
             font=("Segoe UI", 9, "bold"),
             cursor="hand2",
@@ -206,75 +238,82 @@ class WakeHUD:
             btn_row,
             text="Dismiss (Esc)",
             command=self._cancel,
-            bg="#0D0E16",
-            fg="#828B9E",
-            activebackground="#171925",
+            bg="#0E1119",
+            fg="#8D96AA",
+            activebackground="#191D2A",
             activeforeground="#E0E5F0",
             relief="flat",
             bd=0,
-            padx=15,
+            padx=16,
             pady=6,
             font=("Segoe UI", 9),
             cursor="hand2",
         )
         self.cancel_btn.pack(side="left", padx=6)
 
-        # Pre-render smooth ambient glow & bokeh sprites for anti-aliased compositing
-        self._bg_base = Image.new("RGBA", (self.W_DISP * self.SS, self.H_DISP * self.SS), (5, 6, 12, 255))
-        halo = _build_glow_orb(240 * self.SS, (223, 185, 110))
-        self._bg_base.alpha_composite(
-            halo,
-            ((self.W_DISP * self.SS - halo.width) // 2, (self.H_DISP * self.SS - halo.height) // 2),
-        )
-
-        rng = random.Random(77)
-        self._particles = [
-            {
-                "ang": rng.uniform(0, math.tau),
-                "rad": rng.uniform(26, 98),
-                "spd": rng.uniform(0.32, 1.05) * (1 if i % 2 == 0 else -1),
-                "sz": rng.choice((1.4, 1.8, 2.2, 2.8, 3.4)),
-                "phase": rng.uniform(0, math.tau),
-                "col": rng.choice(((252, 234, 185), (223, 185, 110), (205, 158, 72), (255, 241, 204))),
-                "drift": rng.uniform(0.85, 1.32),
-            }
-            for i in range(44)
-        ]
-
         _apply_win11_round_corners(self.root)
+        self._init_canvas_items()
+
         self.root.bind("<Escape>", lambda _e: self._cancel())
         self.root.bind("<Return>", lambda _e: self._manual_awaken())
+        self.root.update_idletasks()
+        self.root.lift()
         self.root.focus_force()
 
-    def _begin_close(self, delay_ms: int = 160):
+    def _init_canvas_items(self):
+        cx, cy = self.W_DISP * 0.5, self.H_DISP * 0.5
+        try:
+            self._bg_photo = _build_halo_backdrop(self.W_DISP, self.H_DISP)
+            self._star_photo = _build_core_emblem_sprite(92)
+            self.canvas.create_image(0, 0, anchor="nw", image=self._bg_photo)
+        except Exception:
+            pass
+
+        # Pre-create reusable vector items (smooth spline waves, concentric rings, star & sparks)
+        self._wave_b = self.canvas.create_line(0, cy, self.W_DISP, cy, fill="#7E6129", width=1.6, smooth=True)
+        self._wave_a = self.canvas.create_line(0, cy, self.W_DISP, cy, fill="#DFB96E", width=2.2, smooth=True)
+        self._ring_outer = self.canvas.create_oval(cx - 44, cy - 44, cx + 44, cy + 44, outline="#5A4722", width=1.4)
+        self._arc_a = self.canvas.create_arc(cx - 44, cy - 44, cx + 44, cy + 44, start=0, extent=108, style="arc", outline="#F0CD83", width=2.4)
+        self._arc_b = self.canvas.create_arc(cx - 44, cy - 44, cx + 44, cy + 44, start=180, extent=108, style="arc", outline="#B58B3B", width=2.0)
+        self._ring_inner = self.canvas.create_oval(cx - 28, cy - 28, cx + 28, cy + 28, fill="#090B14", outline="#9D7A39", width=1.8)
+        if self._star_photo:
+            self._star_item = self.canvas.create_image(cx, cy, image=self._star_photo)
+        else:
+            self._star_item = self.canvas.create_oval(cx - 6, cy - 6, cx + 6, cy + 6, fill="#F6D58E", outline="")
+
+        rng = random.Random(77)
+        self._particles = []
+        for i in range(28):
+            col = rng.choice(("#FCEAB9", "#DFB96E", "#CFA14D", "#FFF2CE"))
+            r = rng.choice((1.4, 1.8, 2.2, 2.7))
+            item = self.canvas.create_oval(cx - r, cy - r, cx + r, cy + r, fill=col, outline="")
+            self._particles.append({
+                "item": item,
+                "ang": rng.uniform(0, math.tau),
+                "rad": rng.uniform(28, 96),
+                "spd": rng.uniform(0.35, 1.05) * (1 if i % 2 == 0 else -1),
+                "r": r,
+                "phase": rng.uniform(0, math.tau),
+                "drift": rng.uniform(0.88, 1.32),
+            })
+
+    def _begin_close(self, delay_ms: int = 120):
         if self.closing:
             return
         self.closing = True
         self.stop_event.set()
         try:
-            # Transfer foreground activation privileges cleanly to launching parent service
             ctypes.windll.user32.AllowSetForegroundWindow(-1)
         except Exception:
             pass
-        self.root.after(delay_ms, self._fade_out_step)
-
-    def _fade_out_step(self):
-        self.alpha = max(0.0, self.alpha - 0.16)
-        try:
-            self.root.attributes("-alpha", self.alpha)
-        except Exception:
-            pass
-        if self.alpha <= 0.04:
-            self._close()
-        else:
-            self.root.after(16, self._fade_out_step)
+        self.root.after(delay_ms, self._close)
 
     def _manual_awaken(self):
         self.confirmed = True
         self.result = {"awoken": True, "command": ""}
         self.title_lbl.config(text="Arise Confirmed", fg="#F6D58E")
         self.sub_lbl.config(text="Awakening ROYALTY full screen...", fg="#9BE5C2")
-        self._begin_close(180)
+        self._begin_close(140)
 
     def _cancel(self):
         self.result = {"awoken": False, "command": ""}
@@ -287,78 +326,49 @@ class WakeHUD:
             pass
 
     def _draw_scene(self):
-        ss = self.SS
-        w, h = self.W_DISP * ss, self.H_DISP * ss
+        w, h = self.W_DISP, self.H_DISP
         cx, cy = w * 0.5, h * 0.5
-
-        self.smooth_level += (self.target_level - self.smooth_level) * 0.24
+        self.smooth_level += (self.target_level - self.smooth_level) * 0.28
         lvl = self.smooth_level
         if self.confirmed:
-            self.confirm_anim = min(1.0, self.confirm_anim + 0.12)
+            self.confirm_anim = min(1.0, self.confirm_anim + 0.14)
 
-        frame = self._bg_base.copy()
-        dr = ImageDraw.Draw(frame, "RGBA")
-
-        # Soft silky glowing dual sine ribbons
-        amp = (6.0 + lvl * 28.0) * ss * (1.0 - self.confirm_anim * 0.35)
+        amp = (5.5 + lvl * 26.0) * (1.0 - self.confirm_anim * 0.35)
         pts_a, pts_b = [], []
-        for ix in range(36, w - 32, 10):
+        for ix in range(20, w - 16, 12):
             nx = (ix - cx) / (w * 0.46)
             env = max(0.0, (1.0 - nx * nx) ** 1.35)
-            pts_a.append((ix, cy + math.sin(ix * 0.015 - self.phase * 2.5) * amp * env))
-            pts_b.append((ix, cy + math.cos(ix * 0.013 + self.phase * 1.9) * (amp * 0.65) * env))
-        if len(pts_b) >= 2:
-            dr.line(pts_b, fill=(135, 102, 46, 130), width=int(2.2 * ss), joint="curve")
-        if len(pts_a) >= 2:
-            gold_col = (248, 218, 152, 235) if self.confirmed else (223, 185, 110, 210)
-            dr.line(pts_a, fill=gold_col, width=int(2.8 * ss), joint="curve")
+            pts_a.extend((ix, cy + math.sin(ix * 0.03 - self.phase * 2.8) * amp * env))
+            pts_b.extend((ix, cy + math.cos(ix * 0.026 + self.phase * 2.1) * (amp * 0.65) * env))
+        self.canvas.coords(self._wave_b, *pts_b)
+        self.canvas.coords(self._wave_a, *pts_a)
 
-        # Smooth concentric glass core & rotating twin orbital arcs
-        breathe = math.sin(self.phase * 1.8) * 2.0
-        r_outer = (44.0 + lvl * 11.0 + breathe + self.confirm_anim * 14.0) * ss
-        r_inner = (29.0 + lvl * 6.5 - self.confirm_anim * 3.0) * ss
-        dr.ellipse((cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer), outline=(92, 72, 34, 140), width=int(1.6 * ss))
-        deg = (self.phase * 44.0) % 360.0
-        dr.arc((cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer), start=deg, end=deg + 112, fill=(235, 198, 122, 240), width=int(2.4 * ss))
-        dr.arc((cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer), start=deg + 180, end=deg + 292, fill=(176, 136, 62, 200), width=int(2.0 * ss))
-        rim_col = (246, 213, 142, 235) if (lvl > 0.14 or self.confirmed) else (152, 118, 56, 200)
-        dr.ellipse((cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner), fill=(7, 8, 15, 225), outline=rim_col, width=int(2.0 * ss))
+        breathe = math.sin(self.phase * 2.0) * 1.8
+        ro = 44.0 + lvl * 10.0 + breathe + self.confirm_anim * 12.0
+        ri = 28.0 + lvl * 5.5 - self.confirm_anim * 2.5
+        deg = (self.phase * 52.0) % 360.0
 
-        # 4-point celestial star centerpiece
-        s = (13.5 + lvl * 5.0 + self.confirm_anim * 5.0) * ss
-        m = s * 0.22
-        star = [
-            (cx, cy - s), (cx + m, cy - m), (cx + s, cy), (cx + m, cy + m),
-            (cx, cy + s), (cx - m, cy + m), (cx - s, cy), (cx - m, cy - m),
-        ]
-        dr.polygon(star, fill=(255, 244, 214, 255) if self.confirmed else (246, 212, 138, 245))
+        self.canvas.coords(self._ring_outer, cx - ro, cy - ro, cx + ro, cy + ro)
+        self.canvas.coords(self._arc_a, cx - ro, cy - ro, cx + ro, cy + ro)
+        self.canvas.coords(self._arc_b, cx - ro, cy - ro, cx + ro, cy + ro)
+        self.canvas.itemconfig(self._arc_a, start=deg)
+        self.canvas.itemconfig(self._arc_b, start=deg + 180.0)
 
-        # Smooth glowing particles with soft outer halos
+        self.canvas.coords(self._ring_inner, cx - ri, cy - ri, cx + ri, cy + ri)
+        self.canvas.itemconfig(
+            self._ring_inner,
+            outline="#F6D58E" if (lvl > 0.14 or self.confirmed) else "#A47F3B",
+        )
+
         for pt in self._particles:
             ang = pt["ang"] + self.phase * pt["spd"] * (1.0 + lvl * 0.9)
-            rad = pt["rad"] * (1.0 - self.confirm_anim * 0.45) * (0.94 + 0.08 * math.sin(self.phase * 1.4 + pt["phase"]))
-            px = cx + math.cos(ang) * rad * ss * 1.45 * pt["drift"]
-            py = cy + math.sin(ang) * rad * ss * 0.62
-            tw = 0.65 + 0.35 * math.sin(self.phase * 3.0 + pt["phase"])
-            r_dot = pt["sz"] * ss * (0.8 + 0.3 * tw)
-            r_halo = r_dot * 2.2
-            cr, cg, cb = pt["col"]
-            dr.ellipse((px - r_halo, py - r_halo, px + r_halo, py + r_halo), fill=(cr, cg, cb, int(48 * tw)))
-            dr.ellipse((px - r_dot, py - r_dot, px + r_dot, py + r_dot), fill=(cr, cg, cb, int(235 * tw)))
-
-        disp = frame.resize((self.W_DISP, self.H_DISP), Image.Resampling.LANCZOS)
-        self._photo = ImageTk.PhotoImage(disp)
-        self.canvas.delete("all")
-        self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+            rad = pt["rad"] * (1.0 - self.confirm_anim * 0.4) * (0.94 + 0.07 * math.sin(self.phase * 1.5 + pt["phase"]))
+            px = cx + math.cos(ang) * rad * 1.45 * pt["drift"]
+            py = cy + math.sin(ang) * rad * 0.60
+            r = pt["r"] * (0.85 + 0.25 * math.sin(self.phase * 3.0 + pt["phase"]))
+            self.canvas.coords(pt["item"], px - r, py - r, px + r, py + r)
 
     def _tick(self):
-        if not self.closing and self.alpha < 0.97:
-            self.alpha = min(0.97, self.alpha + 0.14)
-            try:
-                self.root.attributes("-alpha", self.alpha)
-            except Exception:
-                pass
-
         while not self.events.empty():
             ev, val = self.events.get_nowait()
             if ev == "level":
@@ -376,15 +386,15 @@ class WakeHUD:
                     text="Awakening ROYALTY full screen..." if not val else f'Command: "{val[:46]}"',
                     fg="#80E8BA",
                 )
-                self._begin_close(260)
+                self._begin_close(180)
             elif ev == "timeout":
                 self.sub_lbl.config(text="No voice heard. Standing by silently.", fg="#7A8395")
-                self._begin_close(220)
+                self._begin_close(160)
 
-        self.phase += 0.045
+        self.phase += 0.04
         self._draw_scene()
         if not self.closing or not self.stop_event.is_set():
-            self.root.after(22, self._tick)
+            self.root.after(16, self._tick)
 
     def _listen_worker(self):
         try:

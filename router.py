@@ -106,7 +106,7 @@ PROVIDERS = [
      "base": "https://api.mistral.ai/v1", "model": "mistral-small-latest", "id_style": "short9",
      "priority": {"live": 2.5, "simple": 3}, "max_chars": 100000},
     {"name": "cohere", "family": "cohere", "enabled": True, "key": "COHERE_API_KEY",
-     "base": "https://api.cohere.ai/compatibility/v1", "model": "command-r",
+     "base": "https://api.cohere.ai/compatibility/v1", "model": "command-a-03-2025",
      "priority": {"simple": 4.5, "analysis": 6, "review": 4.5}, "max_chars": 80000},
     {"name": "openrouter", "family": "openrouter", "enabled": True, "key": "OPENROUTER_API_KEY",
      "base": "https://openrouter.ai/api/v1", "model": "openrouter/free", "daily_limit": 45,

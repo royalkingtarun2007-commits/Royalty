@@ -1305,12 +1305,16 @@ async def ws_gemini_live(websocket: WebSocket):
 
 @app.post("/api/live/warmup")
 def api_live_warmup():
-    """Pre-warm STT, LLM, and Edge TTS network connections before user finishes speaking."""
+    """Pre-warm STT, LLM, Live client/tools, cached greeting MP3 & Edge TTS connections."""
     cfg = load_settings()
-    voice.EDGE_VOICE = cfg.get("voice_name") or "en-US-BrianNeural"
-    voice.EDGE_RATE = cfg.get("voice_speed") or "+4%"
+    vname = cfg.get("voice_name") or "en-US-BrianNeural"
+    vspeed = cfg.get("voice_speed") or "+4%"
+    voice.EDGE_VOICE = vname
+    voice.EDGE_RATE = vspeed
     threading.Thread(target=voice.warmup_connections, daemon=True).start()
     threading.Thread(target=router.warmup_session, daemon=True).start()
+    threading.Thread(target=royalty_live.prewarm_live_client, daemon=True).start()
+    threading.Thread(target=lambda: voice.get_cached_live_greeting(vname, vspeed), daemon=True).start()
     return {"status": "warming"}
 
 
@@ -2221,6 +2225,25 @@ def api_jobs_download_resume(filename: str):
             media_type="application/pdf",
             headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
         )
+
+
+def _startup_warmup_bg():
+    try:
+        cfg = load_settings()
+        vname = cfg.get("voice_name") or "en-US-BrianNeural"
+        vspeed = cfg.get("voice_speed") or "+4%"
+        royalty_live.prewarm_live_client()
+        voice.warmup_connections()
+        router.warmup_session()
+        voice.get_cached_live_greeting(vname, vspeed)
+        system_tool.laptop_status(include_processes=True)
+    except Exception:
+        pass
+
+
+@app.on_event("startup")
+def _on_fastapi_startup():
+    threading.Thread(target=_startup_warmup_bg, daemon=True, name="RoyaltyBootWarmup").start()
 
 
 if __name__ == "__main__":
