@@ -155,7 +155,7 @@ async function runProactiveCheck(isStartup = false) {
       document.getElementById('voiceHint').textContent = data.alerts?.length ? data.alerts[0].text : '';
     }
 
-    if (state.settings.speak_replies && data.speak_text) {
+    if (!liveActive && !isSpeaking && !isSendingChat && state.settings.speak_replies && data.speak_text) {
       speakText(data.speak_text);
     }
   } catch (_) {}
@@ -1487,8 +1487,15 @@ function _flushGeminiPlayback() {
   updateComposerActionButton();
 }
 
+function _isEndLivePhrase(txt) {
+  return /\b(?:end|stop|exit|close|quit|kill|disable|turn\s+off|shut\s+down|terminate)\s+(?:the\s+|this\s+)?(?:royalty\s+)?(?:live(?:\s+(?:session|mode|chat|talk|voice|call))?|listening|voice\s+(?:mode|chat))\b|\b(?:bye|goodbye)\s+(?:royalty|nani)\b|^(?:end|stop|exit|close|quit)\s+live\.?$/i.test((txt || '').trim());
+}
+
 function _playGeminiPcmChunk(buf) {
   if (!liveActive || !geminiPlayCtx || !(buf instanceof ArrayBuffer)) return;
+  if (currentAudio || (window.speechSynthesis && window.speechSynthesis.speaking)) {
+    stopSpeaking();
+  }
   if (geminiPlayCtx.state === 'suspended') geminiPlayCtx.resume().catch(() => {});
   const sampleCount = Math.floor(buf.byteLength / 2);
   if (!sampleCount) return;
@@ -1554,7 +1561,8 @@ async function startLiveConversation() {
   geminiAsstRow = null;
   geminiLastUserText = '';
   geminiLiveReady = false;
-  geminiMode = Boolean(state?.env_keys?.GEMINI_API_KEY);
+  geminiPendingFrames = [];
+  geminiMode = (state?.settings?.live_engine === 'ws') && Boolean(state?.env_keys?.GEMINI_API_KEY);
   liveMuted = false;
   liveActive = true;
 
@@ -1748,7 +1756,8 @@ async function startLiveConversation() {
             liveSpeechFrames = liveSpeechHits;
             liveUtteranceChunks = [...livePreChunks];
             livePreChunks = [];
-            setLivePhase('listening', 'Live Talk · Hearing you...');
+            setLivePhase('listening', 'ROYALTY Live · Hearing you...');
+            fetch('/api/live/warmup', { method: 'POST' }).catch(() => {});
           }
         }
       } else {
@@ -1759,7 +1768,7 @@ async function startLiveConversation() {
         } else {
           liveSilenceMs += frameMs;
         }
-        if (liveSilenceMs >= 950 || liveUtteranceChunks.length >= maxSpeechChunks) {
+        if (liveSilenceMs >= 520 || liveUtteranceChunks.length >= maxSpeechChunks) {
           const captured = liveUtteranceChunks.slice();
           const hadEnoughVoice = liveSpeechFrames >= 5;
           liveUtteranceChunks = [];
@@ -1888,6 +1897,11 @@ function _connectGeminiLiveWs() {
       }
     } else if (msg.type === 'user_delta') {
       const txt = msg.text || '';
+      if (_isEndLivePhrase(txt)) {
+        stopLiveConversation();
+        document.getElementById('voiceHint').textContent = 'Live session ended.';
+        return;
+      }
       if (!geminiUserRow) {
         document.querySelector('.empty-chat')?.remove();
         geminiUserRow = appendMessageDOM({ role: 'user', content: txt || '...' });
@@ -1900,6 +1914,11 @@ function _connectGeminiLiveWs() {
     } else if (msg.type === 'user_commit') {
       const txt = (msg.text || '').trim();
       if (txt) {
+        if (_isEndLivePhrase(txt)) {
+          stopLiveConversation();
+          document.getElementById('voiceHint').textContent = 'Live session ended.';
+          return;
+        }
         if (!geminiUserRow) {
           document.querySelector('.empty-chat')?.remove();
           geminiUserRow = appendMessageDOM({ role: 'user', content: txt });
@@ -1991,7 +2010,7 @@ async function _fallbackLegacyLiveTurn(wavBlob) {
     if (liveActive) resumeLiveAfterSpeech();
     return;
   }
-  if (/^(stop live|end live|exit live|stop listening|bye royalty)\.?$/i.test(transcript)) {
+  if (_isEndLivePhrase(transcript)) {
     stopLiveConversation();
     document.getElementById('voiceHint').textContent = 'Live Talk ended.';
     return;
@@ -2223,13 +2242,18 @@ function resumeLiveAfterSpeech() {
       liveCalFrames = 0;
       liveSpeechHits = 0;
       liveSpeechFrames = 0;
-      setLivePhase('listening', 'Live Talk · Listening for you...');
+      setLivePhase('listening', 'ROYALTY Live · Listening...');
     }
-  }, 360);
+  }, 180);
 }
 
 async function stopLiveConversation() {
   liveActive = false;
+  liveQueueGen += 1;
+  liveAudioQueue = [];
+  liveStreamEnded = true;
+  if (chatAbortCtrl) { try { chatAbortCtrl.abort(); } catch (_) {} chatAbortCtrl = null; }
+  isSendingChat = false;
   liveMuted = false;
   livePhase = 'idle';
   _applyLiveMuteUI();
@@ -3526,7 +3550,11 @@ function renderSettingsView() {
 
   <div class="card" style="margin-bottom:14px;">
     <div class="card-head"><span class="card-title">Voice</span></div>
-    ${setRow('Live studio voice (ROYALTY Live)', `<select onchange="updateSettings({live_voice_name:this.value})">
+    ${setRow('ROYALTY Live engine', `<select onchange="updateSettings({live_engine:this.value})">
+      <option value="fast" ${(c.live_engine || 'fast') === 'fast' ? 'selected' : ''}>Studio Fast Live — 1 Clear Voice & Full Tools (Recommended)</option>
+      <option value="ws" ${c.live_engine === 'ws' ? 'selected' : ''}>Duplex Audio WebSocket (Experimental)</option>
+    </select>`)}
+    ${setRow('Live studio voice (Duplex WS)', `<select onchange="updateSettings({live_voice_name:this.value})">
       <option value="Charon" ${!c.live_voice_name || c.live_voice_name === 'Charon' ? 'selected' : ''}>Charon — Deep Authoritative Baritone (Recommended)</option>
       <option value="Orus" ${c.live_voice_name === 'Orus' ? 'selected' : ''}>Orus — Firm Sovereign Counsel</option>
       <option value="Fenrir" ${c.live_voice_name === 'Fenrir' ? 'selected' : ''}>Fenrir — Strong Bold Tone</option>

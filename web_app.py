@@ -88,6 +88,7 @@ _last_mail_check_ts = 0.0
 
 DEFAULT_SETTINGS = {
     "app_name": "ROYALTY",
+    "live_engine": "fast",
     "live_voice_name": "Charon",
     "voice_name": voice.EDGE_VOICE,
     "voice_speed": voice.EDGE_RATE,
@@ -201,6 +202,8 @@ def load_settings():
                 cfg["backdrop"] = "cosmic"
             if cfg.get("font_style") not in ("sovereign", "modern", "editorial", "cyber"):
                 cfg["font_style"] = "sovereign"
+            if cfg.get("live_engine") not in ("fast", "ws"):
+                cfg["live_engine"] = "fast"
         except Exception:
             pass
     main.cross_check_enabled = bool(cfg["cross_check"])
@@ -216,6 +219,8 @@ def save_settings(cfg):
         merged["backdrop"] = "cosmic"
     if merged.get("font_style") not in ("sovereign", "modern", "editorial", "cyber"):
         merged["font_style"] = "sovereign"
+    if merged.get("live_engine") not in ("fast", "ws"):
+        merged["live_engine"] = "fast"
     with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
         json.dump(merged, f, indent=2)
     main.cross_check_enabled = bool(merged["cross_check"])
@@ -905,11 +910,21 @@ class _LiveAudioPipeline:
             self._buf += delta
             while True:
                 m = re.search(r"([.!?]+(?:\s+|$)|\n+)", self._buf)
+                if not m and len(self._buf) >= 42:
+                    m = re.search(r"([,;:]\s+|—\s*)", self._buf[32:])
+                    if m:
+                        cut = 32 + m.end()
+                        head = self._buf[:cut].strip()
+                        if len(re.sub(r"[*_`#>]", "", head).strip()) >= 20:
+                            self._buf = self._buf[cut:].lstrip()
+                            self._submit(head)
+                            continue
+                    break
                 if not m:
                     break
                 cut = m.end()
                 head = self._buf[:cut].strip()
-                if len(re.sub(r"[*_`#>]", "", head).strip()) >= 10:
+                if len(re.sub(r"[*_`#>]", "", head).strip()) >= 8:
                     self._buf = self._buf[cut:].lstrip()
                     self._submit(head)
                     continue
@@ -1395,7 +1410,11 @@ def api_live_turn(
 
             emit({"type": "transcript", "text": transcript, "backend": backend, "stt_s": took})
 
-            if re.match(r"^(stop live|end live|exit live|stop listening|bye royalty)\.?$", transcript, flags=re.IGNORECASE):
+            if re.search(
+                r"\b(?:end|stop|exit|close|quit|kill|disable|turn\s+off|shut\s+down|terminate)\s+(?:the\s+|this\s+)?(?:royalty\s+)?(?:live(?:\s+(?:session|mode|chat|talk|voice|call))?|listening|voice\s+(?:mode|chat))\b|\b(?:bye|goodbye)\s+(?:royalty|nani)\b|^(?:end|stop|exit|close|quit)\s+live\.?$",
+                transcript,
+                flags=re.IGNORECASE,
+            ):
                 emit({"type": "control", "action": "stop_live"})
                 emit({"type": "done"})
                 return
@@ -2236,6 +2255,7 @@ def _startup_warmup_bg():
         voice.warmup_connections()
         router.warmup_session()
         voice.get_cached_live_greeting(vname, vspeed)
+        local_vision.warmup()
         system_tool.laptop_status(include_processes=True)
     except Exception:
         pass

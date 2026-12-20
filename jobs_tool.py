@@ -47,6 +47,17 @@ JOB_BOARD_DOMAINS = {
 HR_KEYWORDS = ("hr", "talent", "recruit", "career", "careers", "jobs", "hiring", "people", "team", "founder", "cto", "hello")
 
 
+def _fetch_url_text(url: str, max_chars: int = 5000) -> str:
+    """Safely fetch cleaned visible text from a public URL using research_tool."""
+    try:
+        res = research_tool._fetch_page_text(url, max_chars=max_chars)
+        if isinstance(res, dict) and res.get("status") == "ok":
+            return (res.get("text") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _load_jobs_state():
     if not os.path.exists(JOBS_STATE_FILE):
         return {"last_jobs": [], "applications": [], "updated_at": ""}
@@ -213,7 +224,7 @@ def find_hr_emails(company="", role="", job_url="", job_index=None, **_):
 
     # 1. Inspect the job listing URL itself + company careers/contact subpages if on company domain
     if job_url and research_tool._is_safe_public_url(job_url):
-        page_txt = research_tool._fetch_page_text(job_url, limit=5000)
+        page_txt = _fetch_url_text(job_url, max_chars=5000)
         if page_txt:
             checked_sources.append(job_url)
             _absorb(page_txt, job_url)
@@ -224,7 +235,7 @@ def find_hr_emails(company="", role="", job_url="", job_index=None, **_):
             for sub in ("/careers", "/contact", "/about"):
                 sub_url = f"{scheme}://{urlparse(job_url).netloc}{sub}"
                 if research_tool._is_safe_public_url(sub_url):
-                    sub_txt = research_tool._fetch_page_text(sub_url, limit=3000)
+                    sub_txt = _fetch_url_text(sub_url, max_chars=3000)
                     if sub_txt:
                         checked_sources.append(sub_url)
                         _absorb(sub_txt, sub_url)
@@ -378,7 +389,7 @@ def prepare_tailored_resume(company="", role="", job_description="", job_url="",
 
     jd_text = (job_description or (job or {}).get("summary") or "").strip()
     if not jd_text and job_url and research_tool._is_safe_public_url(job_url):
-        jd_text = research_tool._fetch_page_text(job_url, limit=3000)
+        jd_text = _fetch_url_text(job_url, max_chars=3000)
 
     target_desc = f"{role or 'Software / AI Engineer'} at {company or 'Target Company'}"
     tailor = {

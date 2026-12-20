@@ -199,22 +199,30 @@ def _build_message(to, subject, body, reply_to_id=None, svc=None, attachment_pat
 
 
 # ---------------- tools ----------------
-def search_mails(query="is:unread", max_results=10, **_):
-    """Search Gmail messages (defaults to unread inbox mail). Returns metadata and snippets."""
+def search_mails(query="is:unread", max_results=10, include_body=None, **_):
+    """Search Gmail messages. Automatically pulls cleaned body excerpts for deep matches."""
     query = (query or "is:unread").strip()
     max_results = max(1, min(int(max_results or 10), 20))
     try:
         svc = _service()
         res = svc.users().messages().list(userId="me", q=query, maxResults=max_results).execute()
         refs = res.get("messages") or []
+        want_bodies = (bool(include_body) if include_body is not None else (query.lower() != "is:unread" or len(refs) <= 6))
         items = []
-        for ref in refs:
+        for idx, ref in enumerate(refs):
+            fetch_full = want_bodies and idx < 6
             m = svc.users().messages().get(
-                userId="me", id=ref["id"], format="metadata",
-                metadataHeaders=["From", "Subject", "Date"],
+                userId="me",
+                id=ref["id"],
+                format="full" if fetch_full else "metadata",
+                **(
+                    {}
+                    if fetch_full
+                    else {"metadataHeaders": ["From", "Subject", "Date"]}
+                ),
             ).execute()
             hdrs = _header_map(m.get("payload", {}).get("headers"))
-            items.append({
+            row = {
                 "id": m.get("id"),
                 "thread_id": m.get("threadId"),
                 "from": _clean_space(hdrs.get("from", "")),
@@ -222,7 +230,12 @@ def search_mails(query="is:unread", max_results=10, **_):
                 "date": hdrs.get("date", ""),
                 "unread": "UNREAD" in (m.get("labelIds") or []),
                 "snippet": _clean_space(m.get("snippet") or "")[:300],
-            })
+            }
+            if fetch_full:
+                body, _ = _extract_body(m.get("payload"))
+                if body:
+                    row["body_excerpt"] = _clean_space(body)[:850]
+            items.append(row)
         return {
             "status": "ok",
             "query": query,
@@ -338,6 +351,7 @@ TOOL_SPECS = [
                 "properties": {
                     "query": {"type": "string", "description": "Gmail search query, default 'is:unread'"},
                     "max_results": {"type": "integer", "description": "Number of mails (default 10, max 20)"},
+                    "include_body": {"type": "boolean", "description": "Include email body text"},
                 },
             },
         },

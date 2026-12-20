@@ -26,6 +26,19 @@ import voice
 GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "").strip() or "gemini-3.1-flash-live-preview"
 LIVE_VOICES = ("Charon", "Orus", "Fenrir", "Puck", "Aoede", "Kore")
 
+END_LIVE_RE = re.compile(
+    r"\b(?:end|stop|exit|close|quit|kill|disable|turn\s+off|shut\s+down|terminate)\s+"
+    r"(?:the\s+|this\s+)?(?:royalty\s+)?(?:live(?:\s+(?:session|mode|chat|talk|voice|call))?|listening|voice\s+(?:mode|chat))\b"
+    r"|\b(?:bye|goodbye)\s+(?:royalty|nani)\b"
+    r"|^(?:end|stop|exit|close|quit)\s+live\.?$",
+    re.IGNORECASE,
+)
+
+
+def is_end_live_phrase(text: str) -> bool:
+    return bool(END_LIVE_RE.search((text or "").strip()))
+
+
 _EDGE_TO_GEMINI_VOICE = {
     "en-US-BrianNeural": "Charon",
     "en-US-AndrewNeural": "Charon",
@@ -238,9 +251,11 @@ async def handle_gemini_live_ws(
                     state["user_committed"] = True
                     state["turn_t0"] = time.time()  # Measure response generation time from commit, not user speech start
                     await websocket.send_json({"type": "user_commit", "text": u_txt})
-                    if re.match(r"^(stop live|end live|exit live|stop listening|bye royalty)\.?$", u_txt, flags=re.IGNORECASE):
+                    if is_end_live_phrase(u_txt):
                         await websocket.send_json({"type": "control", "action": "stop_live"})
                         stop_ev.set()
+                        return True
+                return False
 
             async def _ws_to_gemini():
                 try:
@@ -283,7 +298,8 @@ async def handle_gemini_live_ws(
                             if stop_ev.is_set():
                                 break
                             if getattr(resp, "tool_call", None):
-                                await _commit_user_if_needed()
+                                if await _commit_user_if_needed() or stop_ev.is_set():
+                                    break
                                 fresps = []
                                 cur_cfg = load_settings()
                                 for fc in resp.tool_call.function_calls:
@@ -324,11 +340,16 @@ async def handle_gemini_live_ws(
                                     state["turn_t0"] = time.time()
                                 state["user_buf"] += voice._fix_mojibake(it.text, strip=False)
                                 state["user_committed"] = False
-                                await websocket.send_json({"type": "user_delta", "text": state["user_buf"].strip()})
+                                cur_u = state["user_buf"].strip()
+                                await websocket.send_json({"type": "user_delta", "text": cur_u})
+                                if is_end_live_phrase(cur_u):
+                                    await _commit_user_if_needed()
+                                    break
 
                             ot = getattr(sc, "output_transcription", None)
                             if ot and getattr(ot, "text", None):
-                                await _commit_user_if_needed()
+                                if await _commit_user_if_needed() or stop_ev.is_set():
+                                    break
                                 state["asst_buf"] += voice._fix_mojibake(ot.text, strip=False)
                                 clean_out = (
                                     voice.sanitize_live_speech(state["asst_buf"])
@@ -339,7 +360,8 @@ async def handle_gemini_live_ws(
 
                             mt = getattr(sc, "model_turn", None)
                             if mt and mt.parts:
-                                await _commit_user_if_needed()
+                                if await _commit_user_if_needed() or stop_ev.is_set():
+                                    break
                                 for p in mt.parts:
                                     ind = getattr(p, "inline_data", None)
                                     if ind and ind.data:

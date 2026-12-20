@@ -120,6 +120,7 @@ VK_MAP = {
 EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B}
 
 VISION_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash")
+_VISION_CLIENT_CACHE = {"key": "", "client": None}
 
 
 def _log(event, data):
@@ -456,59 +457,56 @@ def _list_visible_windows():
     return out
 
 
-def _collect_uia_elements(limit=45):
-    """Inspect interactive controls in the foreground window with exact click coordinates."""
+def _collect_uia_elements(limit=40, time_budget_s=0.28):
+    """Inspect interactive controls in the foreground window safely across COM worker threads."""
     try:
         import uiautomation as auto
     except Exception:
         return []
 
-    fg = None
-    try:
-        fg = auto.GetForegroundControl()
-    except Exception:
-        return []
-    if not fg:
-        return []
-
     interesting = {
         "ButtonControl", "EditControl", "HyperlinkControl", "TabItemControl",
-        "MenuItemControl", "CheckBoxControl", "RadioButtonControl", "ComboBoxControl",
-        "ListItemControl", "TreeItemControl", "DocumentControl",
+        "MenuItemControl", "CheckBoxControl", "RadioBoxControl", "RadioButtonControl",
+        "ComboBoxControl", "ListItemControl", "TreeItemControl", "DocumentControl",
     }
     elements = []
     seen = set()
+    deadline = time.monotonic() + float(time_budget_s or 0.28)
     try:
-        # Tight breadth-limited scan (~45-85ms) for native controls; web/app content comes from fast parallel OCR
-        queue = [(fg, 0)]
-        visited = 0
-        while queue and len(elements) < limit and visited < 150:
-            ctrl, depth = queue.pop(0)
-            visited += 1
-            if depth > 7:
-                continue
-            try:
-                ctype = ctrl.ControlTypeName
-                name = (ctrl.Name or "").strip()
-                rect = ctrl.BoundingRectangle
-                if rect and rect.width() > 6 and rect.height() > 6 and ctype in interesting:
-                    cx = int((rect.left + rect.right) / 2)
-                    cy = int((rect.top + rect.bottom) / 2)
-                    key = (ctype, name.lower()[:40], cx // 10, cy // 10)
-                    if (name or ctype == "EditControl") and key not in seen:
-                        seen.add(key)
-                        elements.append({
-                            "type": ctype.replace("Control", ""),
-                            "name": name[:80],
-                            "x": cx,
-                            "y": cy,
-                            "w": int(rect.width()),
-                            "h": int(rect.height()),
-                        })
-                for child in ctrl.GetChildren():
-                    queue.append((child, depth + 1))
-            except Exception:
-                continue
+        with auto.UIAutomationInitializerInThread():
+            fg = auto.GetForegroundControl()
+            if not fg:
+                return []
+            queue = [(fg, 0)]
+            visited = 0
+            while queue and len(elements) < limit and visited < 130 and time.monotonic() < deadline:
+                ctrl, depth = queue.pop(0)
+                visited += 1
+                if depth > 6:
+                    continue
+                try:
+                    ctype = ctrl.ControlTypeName
+                    name = (ctrl.Name or "").strip()
+                    rect = ctrl.BoundingRectangle
+                    if rect and rect.width() > 6 and rect.height() > 6 and ctype in interesting:
+                        cx = int((rect.left + rect.right) / 2)
+                        cy = int((rect.top + rect.bottom) / 2)
+                        key = (ctype, name.lower()[:40], cx // 10, cy // 10)
+                        if (name or ctype == "EditControl") and key not in seen:
+                            seen.add(key)
+                            elements.append({
+                                "type": ctype.replace("Control", ""),
+                                "name": name[:80],
+                                "x": cx,
+                                "y": cy,
+                                "w": int(rect.width()),
+                                "h": int(rect.height()),
+                            })
+                    if time.monotonic() < deadline:
+                        for child in ctrl.GetChildren():
+                            queue.append((child, depth + 1))
+                except Exception:
+                    continue
     except Exception:
         pass
     return elements
@@ -543,7 +541,7 @@ def _find_uia_target(query: str):
     return None
 
 
-def _grab_screen_jpeg_bytes(max_width=1360):
+def _grab_screen_jpeg_bytes(max_width=1080):
     from PIL import ImageGrab
     img = ImageGrab.grab()
     orig_w, orig_h = img.width, img.height
@@ -551,7 +549,7 @@ def _grab_screen_jpeg_bytes(max_width=1360):
         nh = int(img.height * (max_width / img.width))
         img = img.resize((max_width, nh))
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=78)
+    img.convert("RGB").save(buf, format="JPEG", quality=72)
     return buf.getvalue(), orig_w, orig_h
 
 
@@ -562,12 +560,17 @@ def _gemini_vision_query(prompt: str, jpeg_bytes: bytes) -> str:
     try:
         from google import genai
         from google.genai import types
-        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=10000))
+        if _VISION_CLIENT_CACHE["client"] is not None and _VISION_CLIENT_CACHE["key"] == api_key:
+            client = _VISION_CLIENT_CACHE["client"]
+        else:
+            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=8000))
+            _VISION_CLIENT_CACHE["key"] = api_key
+            _VISION_CLIENT_CACHE["client"] = client
         parts = [
             types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
             prompt,
         ]
-        cfg = types.GenerateContentConfig(max_output_tokens=260, temperature=0.1)
+        cfg = types.GenerateContentConfig(max_output_tokens=220, temperature=0.1)
         for model in VISION_MODELS:
             try:
                 resp = client.models.generate_content(model=model, contents=parts, config=cfg)
@@ -689,13 +692,13 @@ def see_screen(question="", save=False, use_ai=False, target_window="", **_):
         def _run_ocr():
             try:
                 import local_vision
-                return local_vision.ocr_screen(max_width=1280)
+                return local_vision.ocr_screen(max_width=1080)
             except Exception:
                 return {"lines": [], "elapsed_ms": 0}
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             fut_ocr = pool.submit(_run_ocr)
-            fut_uia = pool.submit(_collect_uia_elements, 35)
+            fut_uia = pool.submit(_collect_uia_elements, 35, 0.28)
             fut_win = pool.submit(_list_visible_windows)
             ocr_res = fut_ocr.result()
             uia_elems = fut_uia.result()

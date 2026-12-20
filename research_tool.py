@@ -398,11 +398,12 @@ def _interleave_and_dedupe(source_lists, max_results):
 
 
 # ---------------- tools ----------------
-def web_research(query, max_results=5, fetch_pages=True, recency="any", **_):
-    """Search multiple web sources and read top pages for deeper answers."""
+def web_research(query, max_results=5, fetch_pages=True, recency="any", deep=False, **_):
+    """Search multiple web sources and deeply extract full text + contact emails from top pages."""
     query = _clean_space(query)
     if not query:
         return {"status": "error", "error": "query cannot be empty"}
+    is_deep = bool(deep) or (int(max_results or 5) >= 6)
     max_results = max(1, min(int(max_results or 5), 10))
     tl_map = {"day": "d", "week": "w", "month": "m", "year": "y"}
     tl = tl_map.get(str(recency or "any").lower())
@@ -438,23 +439,35 @@ def web_research(query, max_results=5, fetch_pages=True, recency="any", **_):
             }
 
         if fetch_pages:
+            page_limit = 5 if is_deep else 3
+            char_cap = 3800 if is_deep else MAX_EXCERPT_CHARS
             targets = [
                 item for item in results
                 if "news.google.com/rss/articles" not in item["url"]
-            ][:3]
+            ][:page_limit]
             if targets:
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    page_futs = [(item, pool.submit(_fetch_page_text, item["url"], MAX_EXCERPT_CHARS)) for item in targets]
+                email_rx = re.compile(r"\b[A-Za-z0-9._%+-]{1,50}@[A-Za-z0-9.-]{2,80}\.[A-Za-z]{2,12}\b")
+                with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+                    page_futs = [(item, pool.submit(_fetch_page_text, item["url"], char_cap)) for item in targets]
                     for item, fut in page_futs:
                         page = fut.result()
                         if page.get("status") == "ok":
-                            item["page_excerpt"] = page["text"]
+                            txt = page["text"]
+                            item["page_excerpt"] = txt
+                            ems = [
+                                e.lower() for e in email_rx.findall(txt)
+                                if not e.lower().startswith(("noreply@", "no-reply@"))
+                                and not e.lower().endswith((".png", ".jpg", ".svg"))
+                            ]
+                            if ems:
+                                item["extracted_emails"] = list(dict.fromkeys(ems))[:5]
                         else:
                             item["page_note"] = f"could not read full page ({page.get('error')})"
 
         return {
             "status": "ok",
             "query": query,
+            "deep": is_deep,
             "result_count": len(results),
             "sources_used": sources_used,
             "warnings": warnings,
@@ -463,7 +476,7 @@ def web_research(query, max_results=5, fetch_pages=True, recency="any", **_):
             "results": results,
         }
 
-    return _cached(f"research:{query}:{max_results}:{fetch_pages}:{tl}", 300, _run)
+    return _cached(f"research:{query}:{max_results}:{fetch_pages}:{tl}:{is_deep}", 300, _run)
 
 
 def get_updates(topic, timeframe="week", region="IN", max_results=6, **_):
@@ -619,9 +632,20 @@ def _fetch_arbeitnow_jobs():
 
 def _fetch_web_jobs(query, location):
     loc_q = location or "India OR remote"
-    rows, err = _ddgs_text(f"{query} jobs {loc_q} apply", max_results=6, timelimit="m")
+    q1 = f"{query} jobs {loc_q} apply"
+    q2 = f'("{query}") (site:internshala.com OR site:linkedin.com/jobs OR site:wellfound.com OR site:greenhouse.io OR site:lever.co) {loc_q}'
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_ddgs_text, q1, 6, "m")
+        f2 = pool.submit(_ddgs_text, q2, 6, "m")
+        r1, e1 = f1.result()
+        r2, e2 = f2.result()
     out = []
-    for r in rows:
+    seen_u = set()
+    for r in (r1 or []) + (r2 or []):
+        u = r.get("url", "")
+        if not u or u in seen_u:
+            continue
+        seen_u.add(u)
         out.append({
             "title": r.get("title", ""),
             "company": "",
@@ -630,14 +654,14 @@ def _fetch_web_jobs(query, location):
             "salary": "",
             "published": "",
             "tags": [],
-            "summary": r.get("snippet", "")[:350],
-            "url": r.get("url", ""),
+            "summary": r.get("snippet", "")[:380],
+            "url": u,
             "source": r.get("source", "web_search"),
         })
-    return out, err
+    return out, (e1 or e2 if not out else None)
 
 
-def search_jobs(query="AI Engineer", location="", remote_only=False, max_results=5, **_):
+def search_jobs(query="AI Engineer", location="", remote_only=False, max_results=5, deep=False, **_):
     """Pull AI/tech job listings from public feeds and rank them against the user's stored profile."""
     query = _clean_space(query) or "AI Engineer"
     max_results = max(1, min(int(max_results or 5), 10))
@@ -724,12 +748,19 @@ def search_jobs(query="AI Engineer", location="", remote_only=False, max_results
             job["match_score"] = score
             job["matched_skills"] = matched_skills
             job["match_reasons"] = reasons
-            job["summary"] = (job.get("summary") or "")[:180]
+            job["summary"] = (job.get("summary") or "")[:360]
             job.pop("tags", None)
             scored.append(job)
 
         scored.sort(key=lambda j: j["match_score"], reverse=True)
         top = scored[:max_results]
+        if deep and top:
+            with ThreadPoolExecutor(max_workers=min(3, len(top))) as dp:
+                futs = [(j, dp.submit(_fetch_page_text, j["url"], 2200)) for j in top[:3] if j.get("url")]
+                for j, fut in futs:
+                    pg = fut.result()
+                    if isinstance(pg, dict) and pg.get("status") == "ok":
+                        j["page_details"] = pg["text"]
         if not top:
             return {
                 "status": "error",
@@ -779,6 +810,7 @@ TOOL_SPECS = [
                     "max_results": {"type": "integer", "description": "Number of sources (default 5, max 10)"},
                     "fetch_pages": {"type": "boolean", "description": "Read top pages for fuller context (default true)"},
                     "recency": {"type": "string", "enum": ["any", "day", "week", "month", "year"]},
+                    "deep": {"type": "boolean", "description": "Deep read up to 5 pages"},
                 },
                 "required": ["query"],
             },
