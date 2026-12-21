@@ -12,6 +12,7 @@ import json
 import time
 import asyncio
 import datetime
+import threading
 
 from fastapi import WebSocketDisconnect
 from google import genai
@@ -21,6 +22,7 @@ import env_loader  # noqa: F401 - ensure .env keys are loaded
 import main
 import desktop_tool
 import gmail_tool
+import evolution_tool
 import voice
 
 GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "").strip() or "gemini-3.1-flash-live-preview"
@@ -397,6 +399,11 @@ async def handle_gemini_live_ws(
                                         }
                                         u_msg = {"role": "user", "content": u_txt or "[Voice message]", "created_at": now_hm}
                                         updated_conv = append_conv_exchange(cid, u_msg, asst_msg)
+                                        threading.Thread(
+                                            target=evolution_tool.record_task_episode,
+                                            args=(u_msg["content"], "live", "royalty-live", elapsed, list(tools_log), True, (a_txt or "")[:220]),
+                                            daemon=True,
+                                        ).start()
                                         with agent_lock:
                                             main.turns.append([
                                                 {"role": "user", "content": u_msg["content"]},

@@ -47,6 +47,7 @@ import desktop_tool
 import whatsapp_tool
 import attendance_tool
 import jobs_tool
+import evolution_tool
 import local_vision
 import cross_check
 import voice
@@ -105,6 +106,8 @@ DEFAULT_SETTINGS = {
     "backdrop": "cosmic",
     "font_style": "sovereign",
     "preferred_fast_brain": "",
+    "self_learning_enabled": True,
+    "auto_code_evolution": True,
     "low_motion": False,
     "recording_mode": False,
     "terminal_ticker": False,
@@ -1053,6 +1056,12 @@ def _run_agent_stream(raw_text: str, cid: str, conv: dict, mode: str, retry_stro
                 "sources": [], "created_at": datetime.datetime.now().strftime("%H:%M"),
             }
             _append_conv_exchange(cid, {"role": "user", "content": raw_text, "created_at": datetime.datetime.now().strftime("%H:%M")}, asst_msg)
+            if cfg.get("self_learning_enabled", True):
+                threading.Thread(
+                    target=evolution_tool.record_task_episode,
+                    args=(raw_text, task, "local-fast", asst_msg["elapsed_s"], asst_msg["tools"], st_flag != "error", ans[:220]),
+                    daemon=True,
+                ).start()
             if live_voice:
                 _record_live_spoken(cid, ans)
             if audio_pipe is not None:
@@ -1082,6 +1091,12 @@ def _run_agent_stream(raw_text: str, cid: str, conv: dict, mode: str, retry_stro
                 "sources": [], "created_at": datetime.datetime.now().strftime("%H:%M"),
             }
             _append_conv_exchange(cid, {"role": "user", "content": raw_text, "created_at": datetime.datetime.now().strftime("%H:%M")}, asst_msg)
+            if cfg.get("self_learning_enabled", True):
+                threading.Thread(
+                    target=evolution_tool.record_task_episode,
+                    args=(raw_text, task, "local-fast", asst_msg["elapsed_s"], asst_msg["tools"], st_flag != "error", ans[:220]),
+                    daemon=True,
+                ).start()
             if live_voice:
                 _record_live_spoken(cid, ans)
             if audio_pipe is not None:
@@ -1094,6 +1109,8 @@ def _run_agent_stream(raw_text: str, cid: str, conv: dict, mode: str, retry_stro
 
         turn = [{"role": "user", "content": text}]
         turn_provider = (cfg.get("preferred_fast_brain") or None) if task in ("live", "simple") else None
+        if not turn_provider and cfg.get("self_learning_enabled", True):
+            turn_provider = evolution_tool.best_provider_for(task)
         tools_log = []
         answer = ""
         final_provider = "-"
@@ -1219,6 +1236,12 @@ def _run_agent_stream(raw_text: str, cid: str, conv: dict, mode: str, retry_stro
             {"role": "user", "content": raw_text, "created_at": datetime.datetime.now().strftime("%H:%M")},
             asst_msg,
         )
+        if cfg.get("self_learning_enabled", True):
+            threading.Thread(
+                target=evolution_tool.record_task_episode,
+                args=(raw_text, task, final_provider, elapsed, list(tools_log), bool(answer and not answer.startswith("Brain error:")), (answer or "")[:220]),
+                daemon=True,
+            ).start()
         emit({
             "type": "answer",
             **asst_msg,
@@ -2244,6 +2267,70 @@ def api_jobs_download_resume(filename: str):
             media_type="application/pdf",
             headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
         )
+
+
+class EvolutionLessonRequest(BaseModel):
+    rule: str
+    category: str = "playbook"
+    pinned: bool = True
+
+
+class EvolutionBuildToolRequest(BaseModel):
+    goal: str = ""
+    tool_name: str = ""
+    code: str = ""
+
+
+class EvolutionToggleToolRequest(BaseModel):
+    tool_name: str
+    enabled: bool = True
+
+
+class EvolutionRollbackRequest(BaseModel):
+    backup_name: str = ""
+
+
+@app.get("/api/evolution/status")
+def api_evolution_status():
+    return evolution_tool.get_evolution_status()
+
+
+@app.post("/api/evolution/reflect")
+def api_evolution_reflect():
+    return evolution_tool.run_self_reflection()
+
+
+@app.post("/api/evolution/lesson")
+def api_evolution_add_lesson(req: EvolutionLessonRequest):
+    return evolution_tool.add_lesson(req.rule, category=req.category, pinned=req.pinned)
+
+
+@app.delete("/api/evolution/lesson/{lesson_id}")
+def api_evolution_delete_lesson(lesson_id: str):
+    return evolution_tool.remove_lesson(lesson_id)
+
+
+@app.post("/api/evolution/build_tool")
+def api_evolution_build_tool(req: EvolutionBuildToolRequest):
+    cfg = load_settings()
+    if not cfg.get("auto_code_evolution", True) and not req.code.strip():
+        return JSONResponse({"status": "blocked", "error": "Auto Code Evolution is disabled in Settings."}, status_code=403)
+    return evolution_tool.create_dynamic_tool(goal=req.goal, tool_name=req.tool_name, code=req.code)
+
+
+@app.post("/api/evolution/tool/toggle")
+def api_evolution_toggle_tool(req: EvolutionToggleToolRequest):
+    return evolution_tool.toggle_dynamic_tool(req.tool_name, enabled=req.enabled)
+
+
+@app.delete("/api/evolution/tool/{tool_name}")
+def api_evolution_delete_tool(tool_name: str):
+    return evolution_tool.delete_dynamic_tool(tool_name)
+
+
+@app.post("/api/evolution/rollback")
+def api_evolution_rollback(req: EvolutionRollbackRequest):
+    return evolution_tool.rollback_upgrade(req.backup_name)
 
 
 def _startup_warmup_bg():

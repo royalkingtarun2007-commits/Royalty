@@ -225,6 +225,7 @@ function renderAllPanels() {
   if (currentView === 'history') renderHistoryView();
   if (currentView === 'memory') renderMemoryView();
   if (currentView === 'brains') renderBrainsView();
+  if (currentView === 'evolution') renderEvolutionView();
   if (currentView === 'settings') renderSettingsView();
 }
 
@@ -248,6 +249,8 @@ function switchView(view) {
     renderMemoryView();
   } else if (view === 'brains') {
     refreshBrains();
+  } else if (view === 'evolution') {
+    renderEvolutionView();
   } else if (view === 'settings') {
     refreshStartupStatus();
     renderSettingsView();
@@ -3588,6 +3591,8 @@ function renderSettingsView() {
   <div class="card" style="margin-bottom:14px;">
     <div class="card-head"><span class="card-title">Behaviour & Safety</span></div>
     ${setRow('Second-opinion fact check', `<input type="checkbox" ${c.cross_check ? 'checked' : ''} onchange="updateSettings({cross_check:this.checked})" />`)}
+    ${setRow('Self-learning & adaptive fastest-brain routing', `<input type="checkbox" ${c.self_learning_enabled !== false ? 'checked' : ''} onchange="updateSettings({self_learning_enabled:this.checked})" />`)}
+    ${setRow('Auto code evolution (synthesize & hot-load verified tools)', `<input type="checkbox" ${c.auto_code_evolution !== false ? 'checked' : ''} onchange="updateSettings({auto_code_evolution:this.checked})" />`)}
     ${setRow('Default brain mode', `<select onchange="updateSettings({default_mode:this.value})">
       <option value="fast" ${c.default_mode === 'fast' ? 'selected' : ''}>Fast</option>
       <option value="deep" ${c.default_mode === 'deep' ? 'selected' : ''}>Deep</option>
@@ -4043,6 +4048,205 @@ async function jobsApply(jobIndex, sendNow) {
   } else {
     _setJobsStatus(res.error || 'Apply failed');
   }
+}
+
+// ---------------- Self-Learning & Evolution View ----------------
+function _setEvoStatus(msg) {
+  const el = document.getElementById('evoStatusMsg');
+  if (el) el.textContent = msg || '';
+}
+
+async function renderEvolutionView() {
+  const body = document.getElementById('evolutionBody');
+  if (!body) return;
+  let data = null;
+  try {
+    const r = await fetch('/api/evolution/status');
+    data = await r.json();
+  } catch (e) {
+    body.innerHTML = `<div class="card"><div class="card-title">Failed to load evolution telemetry</div></div>`;
+    return;
+  }
+
+  const epCount = data.episodes_total || 0;
+  const provList = data.provider_scores || [];
+  const lessons = data.lessons || [];
+  const tools = data.dynamic_tools || [];
+  const upgrades = (data.code_upgrades || []).slice().reverse();
+  const recent = (data.recent_episodes || []).slice().reverse();
+
+  const overallRate = epCount ? `${data.success_rate_pct ?? 100}%` : 'Warmup';
+
+  body.innerHTML = `
+  <div class="card" style="margin-bottom:14px;">
+    <div class="card-head">
+      <div>
+        <div class="card-title">ROYALTY Self-Evolution &amp; Adaptive Training</div>
+        <div style="font-size:12px; color:var(--muted); margin-top:2px;">Learns fastest brains, turns errors into durable rules, builds verified Python tools, and rolls back bad edits automatically.</div>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <span class="mono" id="evoStatusMsg" style="font-size:11.5px; color:var(--accent);"></span>
+        <button class="btn btn-sm btn-primary" onclick="evoReflect()">Run Self-Reflection</button>
+        <button class="btn btn-sm" onclick="renderEvolutionView()">Refresh</button>
+      </div>
+    </div>
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; margin-top:6px;">
+      <div style="padding:10px 12px; border:1px solid var(--border); border-radius:10px;">
+        <div style="font-size:11px; color:var(--muted);">Episodes Recorded</div>
+        <div class="mono" style="font-size:20px; font-weight:700; margin-top:2px;">${epCount}</div>
+      </div>
+      <div style="padding:10px 12px; border:1px solid var(--border); border-radius:10px;">
+        <div style="font-size:11px; color:var(--muted);">Success Rate</div>
+        <div class="mono" style="font-size:20px; font-weight:700; margin-top:2px; color:var(--ok, #4ade80);">${esc(overallRate)}</div>
+      </div>
+      <div style="padding:10px 12px; border:1px solid var(--border); border-radius:10px;">
+        <div style="font-size:11px; color:var(--muted);">Learned Rules</div>
+        <div class="mono" style="font-size:20px; font-weight:700; margin-top:2px;">${lessons.length}</div>
+      </div>
+      <div style="padding:10px 12px; border:1px solid var(--border); border-radius:10px;">
+        <div style="font-size:11px; color:var(--muted);">Dynamic Tools</div>
+        <div class="mono" style="font-size:20px; font-weight:700; margin-top:2px; color:var(--accent);">${tools.length}</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:14px;">
+    <div class="card-head"><span class="card-title">Synthesize &amp; Hot-Load New Capability</span></div>
+    <div style="display:flex; flex-wrap:wrap; gap:8px;">
+      <input id="evoToolGoal" placeholder="Describe new tool (e.g. Track daily LeetCode streak and save summary notes)..." style="flex:2; min-width:240px;" />
+      <input id="evoToolName" placeholder="Optional snake_case name" style="flex:1; min-width:150px;" />
+      <button class="btn btn-sm btn-primary" onclick="evoBuildTool()">Build &amp; Verify Tool</button>
+    </div>
+    ${tools.length ? `<div style="margin-top:12px; display:flex; flex-direction:column; gap:8px;">
+      ${tools.map(t => `<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:9px 12px; border:1px solid var(--border); border-radius:10px;">
+        <div>
+          <div class="mono" style="font-weight:600; font-size:13px;">${esc(t.name)} <span class="pill ${t.enabled ? 'ok' : ''}" style="margin-left:6px;">${t.enabled ? 'Loaded' : 'Paused'}</span></div>
+          <div style="font-size:12px; color:var(--muted); margin-top:2px;">${esc(t.goal || '')}</div>
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button class="btn btn-sm" onclick="evoToggleTool('${esc(t.name)}', ${!t.enabled})">${t.enabled ? 'Pause' : 'Enable'}</button>
+          <button class="btn btn-sm" onclick="evoDeleteTool('${esc(t.name)}')">Delete</button>
+        </div>
+      </div>`).join('')}
+    </div>` : `<div style="font-size:12px; color:var(--muted); margin-top:10px;">No custom dynamic tools synthesized yet. Describe any capability above or ask ROYALTY in chat to build one.</div>`}
+  </div>
+
+  <div class="card" style="margin-bottom:14px;">
+    <div class="card-head"><span class="card-title">Adaptive Brain Performance</span></div>
+    ${provList.length ? `<table style="width:100%; border-collapse:collapse; font-size:12.5px;">
+      <thead><tr style="text-align:left; color:var(--muted); border-bottom:1px solid var(--border);">
+        <th style="padding:6px 4px;">Provider</th><th>Calls</th><th>Success</th><th>Avg Latency</th>
+      </tr></thead>
+      <tbody>
+      ${provList.map(st => {
+        const rate = st.calls ? Math.round(((st.ok || 0) / st.calls) * 100) + '%' : '-';
+        return `<tr style="border-bottom:1px solid var(--border);">
+          <td class="mono" style="padding:7px 4px; font-weight:600;">${esc(st.provider || '')} <span style="color:var(--muted); font-weight:400;">(${esc(st.task || '')})</span></td>
+          <td class="mono">${st.calls || 0}</td>
+          <td class="mono">${rate}</td>
+          <td class="mono">${st.avg_s ?? 0}s</td>
+        </tr>`;
+      }).join('')}
+      </tbody>
+    </table>` : `<div style="font-size:12px; color:var(--muted);">No provider telemetry yet — run tasks in Chat or Live to train routing.</div>`}
+  </div>
+
+  <div class="card" style="margin-bottom:14px;">
+    <div class="card-head"><span class="card-title">Learned Strategy Rules (${lessons.length})</span></div>
+    <div style="display:flex; gap:8px; margin-bottom:10px;">
+      <input id="evoLessonInp" placeholder="Teach ROYALTY a permanent strategy or behavior rule..." style="flex:1;" />
+      <button class="btn btn-sm btn-primary" onclick="evoAddLesson()">Save Rule</button>
+    </div>
+    ${lessons.length ? lessons.map(l => `<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:7px 10px; border:1px solid var(--border); border-radius:8px; margin-bottom:6px;">
+      <div style="font-size:12.5px;"><span class="pill" style="margin-right:6px;">${esc(l.category || 'rule')}</span>${esc(l.rule || '')}</div>
+      <button class="btn btn-sm" onclick="evoDeleteLesson('${esc(l.id)}')">Remove</button>
+    </div>`).join('') : `<div style="font-size:12px; color:var(--muted);">No learned rules yet. Click "Run Self-Reflection" after a few tasks.</div>`}
+  </div>
+
+  <div class="card" style="margin-bottom:14px;">
+    <div class="card-head"><span class="card-title">Code Upgrades &amp; Rollback Snapshots (${upgrades.length})</span></div>
+    ${upgrades.length ? upgrades.map(u => `<div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:8px 10px; border:1px solid var(--border); border-radius:8px; margin-bottom:6px;">
+      <div>
+        <div class="mono" style="font-size:12.5px; font-weight:600;">${esc(u.file || '')} <span style="color:var(--muted); font-weight:400;">· ${esc(u.time || u.at || '')}</span></div>
+        <div style="font-size:12px; color:var(--muted);">${esc(u.reason || u.backup || '')}</div>
+      </div>
+      ${u.backup ? `<button class="btn btn-sm" onclick="evoRollback('${esc(u.backup)}')">Rollback</button>` : ''}
+    </div>`).join('') : `<div style="font-size:12px; color:var(--muted);">No self-modifications yet. Verified backups appear here automatically before any code upgrade.</div>`}
+  </div>
+
+  ${recent.length ? `<div class="card">
+    <div class="card-head"><span class="card-title">Recent Task Episodes</span></div>
+    ${recent.slice(0, 8).map(ep => `<div style="padding:6px 0; border-bottom:1px solid var(--border); font-size:12px;">
+      <span class="pill ${ep.ok ? 'ok' : ''}" style="margin-right:6px;">${ep.ok ? 'OK' : 'FAIL'}</span>
+      <span class="mono" style="color:var(--accent); margin-right:6px;">${esc(ep.provider || '-')} (${ep.elapsed_s || 0}s)</span>
+      <span>${esc(ep.query || '')}</span>
+    </div>`).join('')}
+  </div>` : ''}`;
+}
+
+async function evoReflect() {
+  _setEvoStatus('Reflecting on episodes...');
+  const res = await (await fetch('/api/evolution/reflect', { method: 'POST' })).json();
+  await renderEvolutionView();
+  _setEvoStatus(res.status === 'ok' ? `Added ${res.added_count || 0} rule(s)` : (res.error || res.message || 'Done'));
+}
+
+async function evoAddLesson() {
+  const inp = document.getElementById('evoLessonInp');
+  const rule = (inp?.value || '').trim();
+  if (!rule) return;
+  _setEvoStatus('Saving rule...');
+  const res = await (await fetch('/api/evolution/lesson', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rule, category: 'playbook', pinned: true }),
+  })).json();
+  if (inp) inp.value = '';
+  await renderEvolutionView();
+  _setEvoStatus(res.status === 'ok' ? 'Rule learned' : (res.error || 'Error'));
+}
+
+async function evoDeleteLesson(id) {
+  await fetch(`/api/evolution/lesson/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  await renderEvolutionView();
+  _setEvoStatus('Rule removed');
+}
+
+async function evoBuildTool() {
+  const goal = (document.getElementById('evoToolGoal')?.value || '').trim();
+  const toolName = (document.getElementById('evoToolName')?.value || '').trim();
+  if (!goal) { _setEvoStatus('Describe the tool goal first.'); return; }
+  _setEvoStatus('Synthesizing & verifying Python tool...');
+  const res = await (await fetch('/api/evolution/build_tool', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ goal, tool_name: toolName }),
+  })).json();
+  await renderEvolutionView();
+  _setEvoStatus(res.status === 'ok' ? `Loaded ${res.tool_name}` : (res.error || 'Build failed'));
+}
+
+async function evoToggleTool(toolName, enabled) {
+  _setEvoStatus('Updating tool state...');
+  await fetch('/api/evolution/tool/toggle', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tool_name: toolName, enabled: !!enabled }),
+  });
+  await renderEvolutionView();
+}
+
+async function evoDeleteTool(toolName) {
+  await fetch(`/api/evolution/tool/${encodeURIComponent(toolName)}`, { method: 'DELETE' });
+  await renderEvolutionView();
+  _setEvoStatus(`Deleted ${toolName}`);
+}
+
+async function evoRollback(backupName) {
+  _setEvoStatus('Rolling back...');
+  const res = await (await fetch('/api/evolution/rollback', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ backup_name: backupName }),
+  })).json();
+  await renderEvolutionView();
+  _setEvoStatus(res.status === 'ok' ? `Restored ${res.restored_file}` : (res.error || 'Rollback failed'));
 }
 
 // ---------------- Keyboard Shortcuts (Section 14) ----------------

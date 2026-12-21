@@ -34,7 +34,12 @@ Built by **[Tarun Nani](https://royalkingtarun2007-commits.github.io/Portfolio/)
 ### 6. Daily Attendance Parser & WhatsApp Dispatcher (`attendance_tool.py`)
 - Accepts roll-sheet photos (via chat upload/paste, clipboard, or Attendance view), local OCR / Gemini Vision extraction, formats strict `CSE- II C` FN/AN absentee reports, respects Sunday skip rules, and dispatches to configured WhatsApp recipients.
 
-### 7. Cinema-Grade UI (`web_ui.html`, `static/graphics.js`, `static/splash3d.js`, `static/styles.css`)
+### 7. Autonomous Self-Learning & Code Evolution (`evolution_tool.py`)
+- **Episode & Latency Learning**: records task outcomes, provider speeds, and tool error recovery into local `experience_memory.json` (`record_task_episode`), automatically routing turns to the fastest reliable brain (`best_provider_for`) and injecting distilled strategy rules into system context.
+- **Self-Extending Dynamic Tools**: synthesizes, compiles, isolated-subprocess-verifies, and hot-loads new Python capabilities into `dynamic_tools/` (`evolve_action` / Evolution tab) without restarting the server.
+- **Verified Self-Modification & Rollback**: snapshots target workspace files in `evolution_backups/` before applying edits, validates syntax (`py_compile` / `node -c`), and automatically rolls back on any error (protected credential/security modules and untrusted inputs are blocked).
+
+### 8. Cinema-Grade UI (`web_ui.html`, `static/graphics.js`, `static/splash3d.js`, `static/styles.css`)
 - **Golden Particles Wordmark Splash**: Three.js particle assembly reveal into `Italiana` typography.
 - **4 Living Canvas Scenes**: *Cosmic Nebula*, *Emerald Canopy (Nature)*, *Abyssal Tide (Ocean)*, and *Imperial Obsidian (Royal Silk)* — each supporting Dark and Light themes.
 - **4 Curated Font Pairings**: *Sovereign Heritage*, *Clean Precision*, *Editorial Couture*, and *Command Tech*.

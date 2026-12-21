@@ -20,6 +20,10 @@ usage.json
 attendance_config.json
 jobs_state.json
 actions.jsonl
+experience_memory.json
+experience_memory.json.tmp
+dynamic_tools/
+evolution_backups/
 
 # Generated artifacts, uploads & logs
 uploads/

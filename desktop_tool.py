@@ -541,15 +541,15 @@ def _find_uia_target(query: str):
     return None
 
 
-def _grab_screen_jpeg_bytes(max_width=1080):
+def _grab_screen_jpeg_bytes(max_width=1080, pil_img=None):
     from PIL import ImageGrab
-    img = ImageGrab.grab()
+    img = pil_img if pil_img is not None else ImageGrab.grab()
     orig_w, orig_h = img.width, img.height
     if img.width > max_width:
         nh = int(img.height * (max_width / img.width))
         img = img.resize((max_width, nh))
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=72)
+    img.convert("RGB").save(buf, format="JPEG", quality=76)
     return buf.getvalue(), orig_w, orig_h
 
 
@@ -632,13 +632,18 @@ def _resolve_target_fast(target_desc: str, min_y: int = 0):
     return _vision_find_target(tgt)
 
 
-def _needs_cloud_vision(question: str, use_ai: bool) -> bool:
+def _needs_cloud_vision(question: str, use_ai: bool, ocr_count: int | None = None) -> bool:
     if use_ai:
         return True
     q = (question or "").strip().lower()
+    if ocr_count is not None and ocr_count < 3 and os.environ.get("GEMINI_API_KEY", "").strip():
+        return True
     if not q:
         return False
-    visual_terms = ("photo", "picture", "image", "meme", "drawing", "chart", "graph", "diagram", "color", "icon look", "face", "describe image")
+    visual_terms = (
+        "photo", "picture", "image", "meme", "drawing", "chart", "graph",
+        "diagram", "color", "icon look", "face", "describe image", "describe screen", "visual", "layout",
+    )
     return any(t in q for t in visual_terms)
 
 
@@ -668,8 +673,8 @@ def _auto_focus_mentioned_window(question: str, target_window: str = "") -> str:
     return ""
 
 
-def see_screen(question="", save=False, use_ai=False, target_window="", **_):
-    """Fast parallel UI + Windows OCR screen inspection (<0.5s, 0 API limits); uses Gemini Vision only when needed for photos/images."""
+def see_screen(question="", save=False, use_ai=False, target_window="", high_res=False, **_):
+    """Unified single-capture UIA + Windows OCR inspection (<0.5s); auto-adds Gemini Vision for visual/low-text screens."""
     blocked = _guard_enabled()
     if blocked:
         return blocked
@@ -684,21 +689,32 @@ def see_screen(question="", save=False, use_ai=False, target_window="", **_):
 
     t_start = time.time()
     switched_target = _auto_focus_mentioned_window(question, target_window)
+    shot = None
     try:
+        from PIL import ImageGrab
+        shot = ImageGrab.grab()
+        w, h = shot.width, shot.height
+    except Exception:
         w, h = _screen_size()
+
+    try:
         active_title = _active_window_title()
         cx, cy = _cursor_pos()
+        ocr_max_w = 1440 if high_res else 1180
 
         def _run_ocr():
             try:
                 import local_vision
-                return local_vision.ocr_screen(max_width=1080)
+                if shot is not None:
+                    lines = local_vision.ocr_image(shot, max_width=ocr_max_w)
+                    return {"lines": lines, "elapsed_ms": round((time.time() - t_start) * 1000)}
+                return local_vision.ocr_screen(max_width=ocr_max_w)
             except Exception:
                 return {"lines": [], "elapsed_ms": 0}
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             fut_ocr = pool.submit(_run_ocr)
-            fut_uia = pool.submit(_collect_uia_elements, 35, 0.28)
+            fut_uia = pool.submit(_collect_uia_elements, 40, 0.28)
             fut_win = pool.submit(_list_visible_windows)
             ocr_res = fut_ocr.result()
             uia_elems = fut_uia.result()
@@ -706,14 +722,15 @@ def see_screen(question="", save=False, use_ai=False, target_window="", **_):
 
         ocr_lines = [
             {"text": ln["text"][:140], "x": ln["x"], "y": ln["y"]}
-            for ln in (ocr_res.get("lines") or [])[:45]
+            for ln in (ocr_res.get("lines") or [])[:50]
         ]
         ocr_ms = ocr_res.get("elapsed_ms", 0)
 
         summary = ""
-        if _needs_cloud_vision(question, bool(use_ai)):
+        if _needs_cloud_vision(question, bool(use_ai), ocr_count=len(ocr_lines)):
             try:
-                jpeg_bytes, w, h = _grab_screen_jpeg_bytes(max_width=1280)
+                v_width = 1440 if high_res else 1280
+                jpeg_bytes, w, h = _grab_screen_jpeg_bytes(max_width=v_width, pil_img=shot)
                 q = (question or "").strip() or (
                     "Briefly summarize the visual layout and key content shown."
                 )
