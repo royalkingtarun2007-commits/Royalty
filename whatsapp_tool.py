@@ -266,7 +266,14 @@ def resolve_contact(query: str) -> dict:
     if len(partial) > 1:
         return {"status": "ambiguous", "query": raw, "matches": partial[:6]}
 
-    # 4. Fuzzy match (handles Whisper voice transcription misspellings like "Raahul" / "Amaa")
+    # 4. Fuzzy & phonetic match (handles Whisper voice misspellings like "Raahul", "Amaa", "Rahul bhai")
+    def _phonetic_norm(s: str) -> str:
+        s = re.sub(r"\b(?:bhai|bro|sir|ji|mr|ms|dr|anna|bhaiya|didi)\b", " ", s.lower())
+        s = re.sub(r"\s+", " ", s).strip()
+        return re.sub(r"([a-z])\1+", r"\1", s)
+
+    q_phon = _phonetic_norm(q)
+    q_phon_toks = [tk for tk in q_phon.split() if tk]
     scored = []
     for c in contacts:
         candidates = [c.get("name") or ""] + list(c.get("aliases") or [])
@@ -277,8 +284,19 @@ def resolve_contact(query: str) -> dict:
                 continue
             r_full = difflib.SequenceMatcher(None, q, cand_l).ratio()
             r_tok = max((difflib.SequenceMatcher(None, q, tk).ratio() for tk in cand_l.split()), default=0.0)
-            best = max(best, r_full, r_tok)
-        if best >= 0.64:
+            c_phon = _phonetic_norm(cand_l)
+            c_phon_toks = [tk for tk in c_phon.split() if tk]
+            r_phon = difflib.SequenceMatcher(None, q_phon, c_phon).ratio() if q_phon and c_phon else 0.0
+            if q_phon_toks and c_phon_toks:
+                tok_scores = [
+                    max(difflib.SequenceMatcher(None, qtk, ctk).ratio() for ctk in c_phon_toks)
+                    for qtk in q_phon_toks
+                ]
+                r_phon_tok = sum(tok_scores) / len(tok_scores)
+            else:
+                r_phon_tok = 0.0
+            best = max(best, r_full, r_tok, r_phon, r_phon_tok)
+        if best >= 0.62:
             scored.append((best, c))
 
     if scored:

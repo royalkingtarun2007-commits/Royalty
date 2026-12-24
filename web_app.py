@@ -949,10 +949,69 @@ class _LiveAudioPipeline:
 
 
 def _try_fast_command(raw_text: str, cfg: dict):
-    """Execute unambiguous single-intent open/tab commands locally in <0.3s without an LLM roundtrip."""
+    """Execute unambiguous single-intent system, media, browser, spotlight & app commands in <0.25s with zero LLM latency."""
     clean = re.sub(r"[.!?]+$", "", (raw_text or "").strip()).strip()
     low = clean.lower()
-    if not low or any(sep in low for sep in (",", ";", " and ", " then ", " search ", " play ", " message ", " send ")):
+    if not low or any(sep in low for sep in (",", ";", " and ", " then ")):
+        return None
+
+    # 1. Instant audio/media/screenshot hardware controls
+    hw_map = {
+        "mute": "volume_mute", "mute volume": "volume_mute", "unmute": "volume_mute", "unmute volume": "volume_mute",
+        "volume up": "volume_up", "increase volume": "volume_up", "louder": "volume_up",
+        "volume down": "volume_down", "decrease volume": "volume_down", "quieter": "volume_down",
+        "pause": "media_play_pause", "pause music": "media_play_pause", "play music": "media_play_pause", "resume music": "media_play_pause",
+        "next song": "media_next", "next track": "media_next", "skip song": "media_next",
+        "previous song": "media_prev", "previous track": "media_prev",
+        "take screenshot": "screenshot", "take a screenshot": "screenshot", "capture screen": "screenshot",
+    }
+    if low in hw_map:
+        act = hw_map[low]
+        res = system_tool.laptop_control(act)
+        if res.get("status") == "ok":
+            msg = f"Saved screenshot to {res['path']}." if act == "screenshot" else f"Done — {act.replace('_', ' ')}."
+            return act, "laptop_control", {"action": act}, res, msg
+
+    if low in ("laptop status", "system status", "check cpu", "check ram", "battery status", "check battery"):
+        res = system_tool.laptop_status(include_processes=False)
+        if res.get("status") == "ok":
+            bat = f"{res['battery_pct']}%" if res.get("battery_pct") is not None else "AC"
+            msg = f"CPU is at {res['cpu_pct']}%, RAM at {res['ram_pct']}%, battery {bat}, and {res['disk_free_gb']} GB disk free."
+            return "laptop_status", "laptop_status", {}, res, msg
+
+    m_px = re.match(r"^(?:check\s+|get\s+)?(?:price\s+of\s+)?(btc|bitcoin|eth|ethereum|sol|solana|xrp|doge|bnb)\s*(?:price)?$", low)
+    if m_px:
+        sym = m_px.group(1)
+        res = coindcx_tool.get_price(sym)
+        if res.get("status") == "ok":
+            px = res.get("last_price")
+            chg = res.get("change_24h_pct")
+            msg = f"{res.get('market', sym.upper())} is trading around {px} INR ({chg}% 24h)."
+            return "get_price", "get_price", {"symbol": sym}, res, msg
+
+    m_show = re.match(r"^(?:show me where|highlight|point to|locate on screen)\s+(?:the\s+)?(.+?)(?:\s+button|\s+icon|\s+field)?$", low)
+    if m_show and cfg.get("desktop_control_enabled", True):
+        tgt = m_show.group(1).strip()
+        res = desktop_tool.screen_guide(target=tgt, message=f"Here is '{tgt}'")
+        if res.get("status") == "ok":
+            return "screen_guide", "screen_guide", {"target": tgt}, res, f"Highlighted '{res.get('matched', tgt)}' directly on your screen."
+        return None
+
+    m_g = re.match(r"^(?:google|search google for|search on google)\s+(.+)$", low)
+    if m_g and cfg.get("desktop_control_enabled", True):
+        q = clean[len(clean) - len(m_g.group(1)):].strip()
+        res = desktop_tool.browser_action("google_search", q)
+        if res.get("status") == "ok":
+            return "google_search", "browser_action", {"action": "google_search", "query_or_url": q}, res, f"Opened Google search for {q}."
+
+    m_yt = re.match(r"^(?:search youtube for|youtube search|play on youtube)\s+(.+)$", low)
+    if m_yt and cfg.get("desktop_control_enabled", True):
+        q = clean[len(clean) - len(m_yt.group(1)):].strip()
+        res = desktop_tool.browser_action("youtube_search", q)
+        if res.get("status") == "ok":
+            return "youtube_search", "browser_action", {"action": "youtube_search", "query_or_url": q}, res, f"Opened YouTube search for {q}."
+
+    if any(sep in low for sep in (" search ", " play ", " message ", " send ")):
         return None
 
     m_tab = re.match(r"^(new tab|close tab|reopen tab|next tab|prev(?:ious)? tab)$", low)
@@ -1002,18 +1061,20 @@ def _try_fast_command(raw_text: str, cfg: dict):
     m_open = re.match(r"^(?:open|launch|go to|switch to)\s+(.+)$", low)
     if m_open:
         tgt = m_open.group(1).strip()
-        if tgt in system_tool.URL_ALIASES:
+        url_key = system_tool.resolve_alias_key(tgt, system_tool.URL_ALIASES, cutoff=0.78)
+        app_key = None if url_key else system_tool.resolve_alias_key(tgt, system_tool.APP_ALIASES, cutoff=0.76)
+        if url_key:
             if cfg.get("desktop_control_enabled", True):
-                existing = desktop_tool.focus_tab_if_open(tgt)
+                existing = desktop_tool.focus_tab_if_open(url_key)
                 if existing and existing.get("status") == "ok":
-                    return "switch_tab", "browser_action", {"action": "switch_tab", "query_or_url": tgt}, existing, f"Switched to {existing.get('switched_to') or tgt}."
-            res = system_tool.open_app_or_url(tgt)
+                    return "switch_tab", "browser_action", {"action": "switch_tab", "query_or_url": url_key}, existing, f"Switched to {existing.get('switched_to') or url_key}."
+            res = system_tool.open_app_or_url(url_key)
             if res.get("status") == "ok":
-                return "open", "open_app_or_url", {"target": tgt}, res, f"Opened {tgt} and brought it into focus."
-        elif tgt in system_tool.APP_ALIASES:
-            res = system_tool.open_app_or_url(tgt)
+                return "open", "open_app_or_url", {"target": url_key}, res, f"Opened {url_key} and brought it into focus."
+        elif app_key:
+            res = system_tool.open_app_or_url(app_key)
             if res.get("status") == "ok":
-                return "open", "open_app_or_url", {"target": tgt}, res, f"Switched to {res.get('switched_to') or tgt}."
+                return "open", "open_app_or_url", {"target": app_key}, res, f"Switched to {res.get('switched_to') or app_key}."
     return None
 
 
@@ -1162,26 +1223,22 @@ def _run_agent_stream(raw_text: str, cid: str, conv: dict, mode: str, retry_stro
                     audio_pipe.reset_partial()
 
                 for call in calls:
-                    fn_name = call["function"]["name"]
-                    try:
-                        fn_args = json.loads(call["function"]["arguments"] or "{}")
-                    except Exception:
-                        fn_args = {}
+                    raw_name = call["function"]["name"]
+                    fn_name, func, fn_args = main.resolve_tool_and_args(raw_name, call["function"].get("arguments") or "{}")
 
                     if fn_name == "prepare_order" and not cfg.get("trading_enabled") and not cfg.get("demo_mode"):
                         outcome = {"status": "error", "error": "Trading is OFF in Settings. Enable trading in Settings to prepare orders."}
                     elif fn_name in desktop_tool.REGISTRY and not cfg.get("desktop_control_enabled", True):
                         outcome = {"status": "blocked", "error": "Desktop cursor/keyboard control is paused in Settings."}
                     elif fn_name == "send_mail" and cfg.get("confirm_before_send_mail"):
-                        outcome = gmail_tool.create_draft(**fn_args)
+                        outcome = gmail_tool.create_draft(**{k: v for k, v in fn_args.items() if k in ("to", "subject", "body", "reply_to_id", "attachment_path")})
                         outcome["note"] = "Saved as a draft because 'confirm before sending' is ON in Settings."
                         fn_name = "create_draft"
                     else:
                         emit({"type": "status", "step": "tool", "tool": fn_name, "text": f"Using {fn_name}..."})
                         emit({"type": "tool_start", "name": fn_name, "args": fn_args})
-                        func = main.REGISTRY.get(fn_name)
                         if not func:
-                            outcome = {"status": "error", "error": f"unknown tool {fn_name}"}
+                            outcome = {"status": "error", "error": f"unknown tool {raw_name}"}
                         else:
                             try:
                                 outcome = func(**fn_args)

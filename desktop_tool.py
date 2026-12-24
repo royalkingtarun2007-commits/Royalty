@@ -18,6 +18,7 @@ Safety:
   - Protected secret files (.env, credentials.json, token.json, api.txt) are never accessed via automation.
 """
 import contextlib
+import difflib
 import io
 import os
 import re
@@ -538,6 +539,18 @@ def _find_uia_target(query: str):
         if scored:
             scored.sort(key=lambda item: item[0], reverse=True)
             return scored[0][1]
+    # Fuzzy match for minor UI name typos
+    scored_f = []
+    for e in elems:
+        nm = e["name"].lower()
+        if not nm:
+            continue
+        r = difflib.SequenceMatcher(None, q, nm).ratio()
+        if r >= 0.74:
+            scored_f.append((r, e))
+    if scored_f:
+        scored_f.sort(key=lambda item: item[0], reverse=True)
+        return scored_f[0][1]
     return None
 
 
@@ -615,20 +628,33 @@ def _vision_find_target(target_desc: str):
 
 
 def _resolve_target_fast(target_desc: str, min_y: int = 0):
-    """Resolve UI element locally (UIA -> fast Windows OCR) before ever touching cloud Gemini Vision."""
+    """Resolve UI element locally in parallel (UIA + fast Windows OCR) before ever touching cloud Gemini Vision."""
     tgt = (target_desc or "").strip()
     if not tgt:
         return None
-    uia = _find_uia_target(tgt)
-    if uia and uia["y"] >= min_y:
-        return {"x": uia["x"], "y": uia["y"], "label": uia["name"], "via": "uiautomation"}
-    try:
-        import local_vision
-        ocr_hit = local_vision.find_text_coords(tgt, min_y=min_y)
+
+    def _run_uia():
+        hit = _find_uia_target(tgt)
+        if hit and hit["y"] >= min_y:
+            return {"x": hit["x"], "y": hit["y"], "w": hit.get("w", 40), "h": hit.get("h", 26), "label": hit["name"], "via": "uiautomation"}
+        return None
+
+    def _run_ocr():
+        try:
+            import local_vision
+            return local_vision.find_text_coords(tgt, min_y=min_y)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_uia = pool.submit(_run_uia)
+        f_ocr = pool.submit(_run_ocr)
+        uia = f_uia.result()
+        if uia:
+            return uia
+        ocr_hit = f_ocr.result()
         if ocr_hit:
             return ocr_hit
-    except Exception:
-        pass
     return _vision_find_target(tgt)
 
 
@@ -835,7 +861,7 @@ def mouse_action(action="click", x=None, y=None, target="", end_x=None, end_y=No
             matched_label = hit.get("label", tgt)
 
     try:
-        tx, ty = _smooth_move(float(x), float(y), duration=0.12)
+        tx, ty = _smooth_move(float(x), float(y), duration=0.05 if _PRIORITY_DEPTH > 0 else 0.09)
     except RuntimeError as e:
         return {"status": "aborted", "error": str(e)}
 
@@ -999,6 +1025,10 @@ def window_action(action="list", target="", **_):
                 matched_title = w["title"]
                 break
         if not hwnd:
+            hwnd_f, title_f = system_tool._find_matching_window(q)
+            if hwnd_f:
+                hwnd, matched_title = hwnd_f, title_f
+        if not hwnd:
             return {"status": "error", "error": f"No open window matching '{target}'."}
     else:
         hwnd = win32gui.GetForegroundWindow()
@@ -1101,6 +1131,14 @@ def focus_tab_if_open(query: str) -> dict | None:
         return None
     tabs = _find_browser_tabs_uia(limit=30)
     hit = next((t for t in tabs if ql in t["name"].lower()), None)
+    if hit is None and tabs:
+        scored = [
+            (max(difflib.SequenceMatcher(None, ql, tk).ratio() for tk in re.findall(r"[a-z0-9]+", t["name"].lower()) or [""]), t)
+            for t in tabs
+        ]
+        scored.sort(key=lambda x: x[0], reverse=True)
+        if scored and scored[0][0] >= 0.74:
+            hit = scored[0][1]
     if hit is None:
         return None
     ctrl = hit["ctrl"]
@@ -1134,32 +1172,33 @@ def _find_browser_tabs_uia(limit: int = 30):
     try:
         from collections import deque
         import uiautomation as auto
-        fg = auto.GetForegroundControl()
-        if fg is None:
-            return tabs
-        queue = deque([(fg, 0)])
-        visited = 0
-        seen = set()
-        while queue and len(tabs) < limit and visited < 900:
-            ctrl, depth = queue.popleft()
-            visited += 1
-            if depth > 12:
-                continue
-            try:
-                ct = ctrl.ControlTypeName
-                # Never waste traversal budget inside loaded web page DOM trees
-                if ct == "DocumentControl":
+        with auto.UIAutomationInitializerInThread():
+            fg = auto.GetForegroundControl()
+            if fg is None:
+                return tabs
+            queue = deque([(fg, 0)])
+            visited = 0
+            seen = set()
+            while queue and len(tabs) < limit and visited < 900:
+                ctrl, depth = queue.popleft()
+                visited += 1
+                if depth > 12:
                     continue
-                nm = (ctrl.Name or "").strip()
-                if ct == "TabItemControl" and nm:
-                    low_nm = nm.lower()
-                    if low_nm not in seen:
-                        seen.add(low_nm)
-                        tabs.append({"name": nm, "ctrl": ctrl})
-                for ch in ctrl.GetChildren():
-                    queue.append((ch, depth + 1))
-            except Exception:
-                continue
+                try:
+                    ct = ctrl.ControlTypeName
+                    # Never waste traversal budget inside loaded web page DOM trees
+                    if ct == "DocumentControl":
+                        continue
+                    nm = (ctrl.Name or "").strip()
+                    if ct == "TabItemControl" and nm:
+                        low_nm = nm.lower()
+                        if low_nm not in seen:
+                            seen.add(low_nm)
+                            tabs.append({"name": nm, "ctrl": ctrl})
+                    for ch in ctrl.GetChildren():
+                        queue.append((ch, depth + 1))
+                except Exception:
+                    continue
     except Exception:
         pass
     return tabs
@@ -1338,16 +1377,22 @@ def run_desktop_workflow(steps=None, **_):
                 return {"status": "aborted", "completed_steps": results, "error": "Failsafe abort triggered (top-left corner or Esc)."}
             if not isinstance(st, dict):
                 continue
-            op = (st.get("op") or st.get("action") or "").strip().lower()
+            op_raw = (st.get("op") or st.get("action") or "").strip().lower()
+            op_aliases = {
+                "open": "open_app", "launch": "open_app", "open_app_or_url": "open_app",
+                "click_on": "click", "tap": "click", "type_text": "type",
+                "press_key": "press", "sleep": "wait", "show": "screen_guide", "highlight": "screen_guide",
+            }
+            op = op_aliases.get(op_raw, op_raw)
             res = None
             if op == "wait":
-                secs = max(0.05, min(8.0, float(st.get("seconds") or 0.5)))
+                secs = max(0.05, min(8.0, float(st.get("seconds") or 0.4)))
                 time.sleep(secs)
                 res = {"status": "ok", "waited_s": secs}
             elif op == "open_app":
-                res = system_tool.open_app_or_url(st.get("target") or "")
+                res = system_tool.open_app_or_url(st.get("target") or st.get("app") or "")
             elif op == "browser":
-                res = browser_action(st.get("sub") or st.get("browser_action") or "open_url", st.get("query_or_url") or st.get("target") or "")
+                res = browser_action(st.get("sub") or st.get("browser_action") or "open_url", st.get("query_or_url") or st.get("target") or st.get("url") or "")
             elif op == "window":
                 res = window_action(st.get("sub") or "focus", st.get("target") or "")
             elif op in ("move", "click", "double_click", "right_click", "drag", "scroll_up", "scroll_down"):
@@ -1362,6 +1407,13 @@ def run_desktop_workflow(steps=None, **_):
                 )
             elif op == "see":
                 res = see_screen(st.get("question") or "")
+            elif op == "screen_guide":
+                res = screen_guide(
+                    target=st.get("target") or "",
+                    x=st.get("x"), y=st.get("y"),
+                    message=st.get("message") or st.get("text") or "",
+                    duration=float(st.get("seconds") or 4.0),
+                )
             elif op in ("copy_whatsapp", "whatsapp_copy"):
                 import whatsapp_tool
 
@@ -1373,12 +1425,15 @@ def run_desktop_workflow(steps=None, **_):
             elif op == "ai_web_relay":
                 res = ai_web_relay(**{k: v for k, v in st.items() if k not in ("op", "action")})
             else:
-                res = {"status": "error", "error": f"Unknown workflow op '{op}'"}
+                res = {"status": "error", "error": f"Unknown workflow op '{op_raw}'"}
 
             results.append({"step": idx + 1, "op": op, "result": res})
             if isinstance(res, dict) and res.get("status") in ("error", "aborted", "blocked"):
+                if st.get("continue_on_error") and res.get("status") == "error":
+                    continue
                 return {"status": res["status"], "stopped_at": idx + 1, "steps": results}
-            time.sleep(0.08)
+            if op not in ("wait", "hotkey", "press", "see", "screen_guide"):
+                time.sleep(0.05)
 
     _log("workflow", {"count": len(results)})
     return {"status": "ok", "completed": len(results), "steps": results, "active_window": _active_window_title()}
@@ -1803,6 +1858,169 @@ def ai_web_relay(
     }
 
 
+_GUIDE_STOP_EV = None
+_GUIDE_CLASS_REGISTERED = False
+_GUIDE_DATA = {}
+
+
+def _guide_wnd_proc(hwnd, msg, wp, lp):
+    import win32con
+    import win32gui
+
+    if msg == win32con.WM_PAINT:
+        hdc, ps = win32gui.BeginPaint(hwnd)
+        try:
+            rc = win32gui.GetClientRect(hwnd)
+            # Transparent chroma key fill (RGB(1,2,3) -> COLORREF 0x030201)
+            ck_brush = win32gui.CreateSolidBrush(0x030201)
+            win32gui.FillRect(hdc, rc, ck_brush)
+            win32gui.DeleteObject(ck_brush)
+            info = _GUIDE_DATA.get(int(hwnd), {})
+            bw, bh = int(info.get("bw", 96)), int(info.get("bh", 54))
+            bx = max(6, (rc[2] - bw) // 2)
+            by = rc[3] - bh - 10
+            # Double golden spotlight frame
+            pen_outer = win32gui.CreatePen(win32con.PS_SOLID, 3, 0x4BD0F4)
+            old_p = win32gui.SelectObject(hdc, pen_outer)
+            win32gui.MoveToEx(hdc, bx, by)
+            win32gui.LineTo(hdc, bx + bw, by)
+            win32gui.LineTo(hdc, bx + bw, by + bh)
+            win32gui.LineTo(hdc, bx, by + bh)
+            win32gui.LineTo(hdc, bx, by)
+            win32gui.SelectObject(hdc, old_p)
+            win32gui.DeleteObject(pen_outer)
+
+            msg_txt = (info.get("message") or "").strip()
+            if msg_txt and by >= 32:
+                pill_rc = (8, 4, rc[2] - 8, by - 6)
+                pill_bg = win32gui.CreateSolidBrush(0x181310)
+                win32gui.FillRect(hdc, pill_rc, pill_bg)
+                win32gui.DeleteObject(pill_bg)
+                pen_pill = win32gui.CreatePen(win32con.PS_SOLID, 1, 0x5AD0F4)
+                old_p2 = win32gui.SelectObject(hdc, pen_pill)
+                win32gui.MoveToEx(hdc, pill_rc[0], pill_rc[1])
+                win32gui.LineTo(hdc, pill_rc[2], pill_rc[1])
+                win32gui.LineTo(hdc, pill_rc[2], pill_rc[3])
+                win32gui.LineTo(hdc, pill_rc[0], pill_rc[3])
+                win32gui.LineTo(hdc, pill_rc[0], pill_rc[1])
+                win32gui.SelectObject(hdc, old_p2)
+                win32gui.DeleteObject(pen_pill)
+                win32gui.SetBkMode(hdc, win32con.TRANSPARENT)
+                win32gui.SetTextColor(hdc, 0x9EE2FF)
+                win32gui.DrawText(hdc, f"\u2726 {msg_txt}", -1, pill_rc, win32con.DT_CENTER | win32con.DT_VCENTER | win32con.DT_SINGLELINE)
+        finally:
+            win32gui.EndPaint(hwnd, ps)
+        return 0
+    if msg == win32con.WM_DESTROY:
+        _GUIDE_DATA.pop(int(hwnd), None)
+        win32gui.PostQuitMessage(0)
+        return 0
+    return win32gui.DefWindowProc(hwnd, msg, wp, lp)
+
+
+def screen_guide(target="", x=None, y=None, message="", duration=4.5, **_):
+    """Show Mode: draw a non-blocking golden spotlight & hint directly over any on-screen button or (x,y) coordinate."""
+    global _GUIDE_STOP_EV
+    blocked = _guard_enabled(require_interactive=False)
+    if blocked:
+        return blocked
+
+    matched = target or "target"
+    bw, bh = 110, 48
+    via = "coordinates"
+    if x is None or y is None:
+        if not (target or "").strip():
+            return {"status": "error", "error": "Provide a target UI label or (x, y) coordinates to spotlight."}
+        hit = _resolve_target_fast(target)
+        if not hit:
+            return {"status": "error", "error": f"Could not find '{target}' on screen to highlight."}
+        x, y = hit["x"], hit["y"]
+        bw = max(64, min(320, int(hit.get("w", 96)) + 18))
+        bh = max(36, min(140, int(hit.get("h", 40)) + 14))
+        matched = hit.get("label") or target
+        via = hit.get("via", "local")
+
+    gx, gy = int(round(float(x))), int(round(float(y)))
+    dur = max(1.0, min(15.0, float(duration or 4.5)))
+    label_txt = (message or f"Click {matched}")[:72]
+
+    if _GUIDE_STOP_EV is not None:
+        _GUIDE_STOP_EV.set()
+    stop_ev = threading.Event()
+    _GUIDE_STOP_EV = stop_ev
+
+    sess = system_tool.desktop_session_info()
+    shown_overlay = False
+    if sess.get("interactive"):
+        shown_overlay = True
+
+        def _paint_overlay():
+            try:
+                import win32api
+                import win32con
+                import win32gui
+
+                global _GUIDE_CLASS_REGISTERED
+                cls_name = "RoyaltyScreenGuideCls"
+                hinst = win32api.GetModuleHandle(None)
+                if not _GUIDE_CLASS_REGISTERED:
+                    wc = win32gui.WNDCLASS()
+                    wc.lpfnWndProc = _guide_wnd_proc
+                    wc.hInstance = hinst
+                    wc.lpszClassName = cls_name
+                    try:
+                        win32gui.RegisterClass(wc)
+                    except Exception:
+                        pass
+                    _GUIDE_CLASS_REGISTERED = True
+
+                sw, sh = _screen_size()
+                win_w = max(bw + 40, min(460, len(label_txt) * 9 + 60))
+                win_h = bh + 52
+                wx = max(0, min(sw - win_w, gx - win_w // 2))
+                wy = max(0, min(sh - win_h, gy - bh // 2 - 42))
+                ex_style = (
+                    win32con.WS_EX_TOPMOST
+                    | win32con.WS_EX_TOOLWINDOW
+                    | win32con.WS_EX_NOACTIVATE
+                    | win32con.WS_EX_TRANSPARENT
+                    | win32con.WS_EX_LAYERED
+                )
+                hwnd = win32gui.CreateWindowEx(ex_style, cls_name, "ROYALTY Guide", win32con.WS_POPUP, wx, wy, win_w, win_h, 0, 0, hinst, None)
+                _GUIDE_DATA[int(hwnd)] = {"bw": bw, "bh": bh, "message": label_txt}
+                win32gui.SetLayeredWindowAttributes(hwnd, 0x030201, 240, win32con.LWA_COLORKEY | win32con.LWA_ALPHA)
+                win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
+                win32gui.UpdateWindow(hwnd)
+                t_end = time.time() + dur
+                while not stop_ev.is_set() and time.time() < t_end:
+                    win32gui.PumpWaitingMessages()
+                    if user32.GetAsyncKeyState(0x1B) & 0x8000:
+                        break
+                    time.sleep(0.05)
+                try:
+                    win32gui.DestroyWindow(hwnd)
+                    win32gui.PumpWaitingMessages()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_paint_overlay, daemon=True, name="royalty-screen-guide").start()
+
+    _log("screen_guide", {"x": gx, "y": gy, "matched": matched, "via": via})
+    return {
+        "status": "ok",
+        "mode": "show_guide",
+        "x": gx,
+        "y": gy,
+        "matched": matched,
+        "via": via,
+        "message": label_txt,
+        "overlay_active": shown_overlay,
+        "duration_s": dur,
+    }
+
+
 # ---------------- Tool Specs & Registry ----------------
 TOOL_SPECS = [
     {
@@ -1932,6 +2150,23 @@ TOOL_SPECS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "screen_guide",
+            "description": "Show Mode: draw a glowing click-through spotlight & hint over a button/area without taking control.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Button, menu, or UI text to spotlight on screen"},
+                    "x": {"type": "number", "description": "Optional X pixel if known"},
+                    "y": {"type": "number", "description": "Optional Y pixel if known"},
+                    "message": {"type": "string", "description": "Short guidance tooltip shown above target"},
+                    "duration": {"type": "number", "description": "Seconds to keep spotlight visible (default 4.5)"},
+                },
+            },
+        },
+    },
 ]
 
 REGISTRY = {
@@ -1942,4 +2177,5 @@ REGISTRY = {
     "browser_action": browser_action,
     "run_desktop_workflow": run_desktop_workflow,
     "ai_web_relay": ai_web_relay,
+    "screen_guide": screen_guide,
 }

@@ -22,6 +22,7 @@ only used for analysis as a last resort, and for "best". A small reserve is kept
 Setup: pip install requests
 """
 import os
+import re
 import json
 import time
 import hashlib
@@ -165,7 +166,7 @@ def get_provider_stats(name):
 
 
 def _task_timeout(task):
-    return (6, 22) if task in ("live", "simple") else (8, 36)
+    return (3.5, 14) if task in ("live", "simple") else (6, 26)
 
 
 def _log(text):
@@ -321,12 +322,18 @@ def _short_ids(messages):
 
 
 def _valid_tool_calls(message):
-    """Return True if every tool call has arguments that parse as JSON."""
+    """Return True if every tool call has arguments that parse as JSON (auto-repairing minor trailing commas)."""
     for call in message.get("tool_calls") or []:
+        raw = call["function"]["arguments"] or "{}"
         try:
-            json.loads(call["function"]["arguments"] or "{}")
+            json.loads(raw)
         except Exception:
-            return False
+            repaired = re.sub(r",\s*([}\]])", r"\1", str(raw))
+            try:
+                json.loads(repaired)
+                call["function"]["arguments"] = repaired
+            except Exception:
+                return False
     return True
 
 
@@ -378,7 +385,16 @@ def _candidates(task, size, messages=None, prefer_provider=None,
             if used >= cfg["total"] - cfg["reserve"] and task != "best":
                 continue
         ready.append(p)
-    return sorted(ready, key=lambda p: (0 if p["name"] == prefer_provider else 1, p["priority"][task]))
+    def _rank(p):
+        is_pref = 0 if p["name"] == prefer_provider else 1
+        base_pri = float(p["priority"][task])
+        if task in ("live", "simple"):
+            avg_ms = runtime_stats.get(p["name"], {}).get("avg_latency_ms")
+            if avg_ms is not None:
+                base_pri = base_pri * 0.7 + min(2.5, avg_ms / 1800.0)
+        return (is_pref, base_pri)
+
+    return sorted(ready, key=_rank)
 
 
 def _prepare_request(p, messages, tools, task, max_tokens, stream=False):
@@ -650,6 +666,12 @@ def warmup_session():
     if gem_key:
         try:
             _llm_session().get("https://generativelanguage.googleapis.com/v1beta/openai/models", headers={"Authorization": "Bearer " + gem_key}, timeout=4)
+        except Exception:
+            pass
+    cb_key = os.environ.get("CEREBRAS_API_KEY", "").strip()
+    if cb_key:
+        try:
+            _llm_session().get("https://api.cerebras.ai/v1/models", headers={"Authorization": "Bearer " + cb_key}, timeout=4)
         except Exception:
             pass
 

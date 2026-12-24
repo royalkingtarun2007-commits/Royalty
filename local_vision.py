@@ -9,6 +9,7 @@ PowerShell/.NET WinRT worker process using a compiled StringBuilder JSON seriali
 from __future__ import annotations
 
 import ctypes
+import difflib
 import json
 import os
 import re
@@ -323,6 +324,28 @@ def find_text_coords(
                         mx = (sum(w["x"] for w in matched_words) // len(matched_words)) if matched_words else ln["x"]
                         my = (sum(w["y"] for w in matched_words) // len(matched_words)) if matched_words else ln["y"]
                         cand = (int(50 + ratio * 30), mx, my, ln["w"], ln["h"], ln["text"])
+                        if best is None or cand[0] > best[0]:
+                            best = cand
+
+    # Fuzzy fallback for minor button/UI spelling mistakes (e.g. "Submt" -> "Submit")
+    if best is None and lines:
+        for q in clean_qs:
+            for ln in lines:
+                if ln["y"] < min_y:
+                    continue
+                ltxt = re.sub(r"\s+", " ", ln["text"]).strip().lower()
+                r_line = difflib.SequenceMatcher(None, q, ltxt).ratio()
+                if r_line >= 0.76:
+                    cand = (int(45 + r_line * 25), ln["x"], ln["y"], ln["w"], ln["h"], ln["text"])
+                    if best is None or cand[0] > best[0]:
+                        best = cand
+                for w in ln["words"]:
+                    wt = w["text"].strip().lower()
+                    if len(wt) < 3:
+                        continue
+                    rw = difflib.SequenceMatcher(None, q, wt).ratio()
+                    if rw >= 0.76:
+                        cand = (int(45 + rw * 25), w["x"], w["y"], w["w"], w["h"], w["text"])
                         if best is None or cand[0] > best[0]:
                             best = cand
 

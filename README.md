@@ -20,8 +20,10 @@ Built by **[Tarun Nani](https://royalkingtarun2007-commits.github.io/Portfolio/)
 - **Gemini Live API** native bidirectional WebSocket audio streaming + fast turn-by-turn streaming fallback.
 - Real-time Mute control, adaptive noise floor suppression, Edge-TTS expressive neural fallback voices, and Push-to-Talk (`Space`) recording.
 
-### 4. Full Desktop, Browser & WhatsApp Automation (`desktop_tool.py`, `system_tool.py`, `whatsapp_tool.py`, `local_vision.py`)
-- **Local UIA + Windows OCR + Cursor Control**: resolves screen buttons, inputs, tabs, and controls locally (`pyautogui`, Win32 UI Automation, `system_tool.py`) with a top-left `(0, 0)` failsafe.
+### 4. Full Desktop, Browser, Show Mode & WhatsApp Automation (`desktop_tool.py`, `system_tool.py`, `whatsapp_tool.py`, `local_vision.py`)
+- **Parallel UIA + Windows OCR + Fuzzy Resilience**: resolves buttons, windows, tabs, apps (`"yotube"`, `"whatspp"`), contacts (`"Raahul"`, `"Rahul bhai"`), files, and misspelled tool calls (`main.dispatch_tool`) simultaneously in `<0.2s` so execution never stalls on minor name typos.
+- **Show Mode On-Screen Spotlight (`screen_guide`)**: draws a non-blocking, click-through translucent golden highlight reticle & callout tooltip directly over buttons or UI targets without hijacking your cursor.
+- **Instant Zero-LLM Fast Dispatch (`_try_fast_command`)**: volume/media/screenshot, laptop status, live crypto checks, fuzzy app/tab opens, web searches, and spotlighting execute in `<0.25s` with zero LLM wait.
 - **AI Web Relay (`ai_web_relay`)**: one-step cross-app clipboard/image relay between WhatsApp Desktop and ChatGPT/Gemini web tabs.
 - **WhatsApp Desktop**: fuzzy contact matching (`contacts.json`), chat search, reading/copying latest messages & images, voice/video calling, and verified send state checks.
 

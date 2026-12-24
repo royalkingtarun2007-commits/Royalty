@@ -142,24 +142,23 @@ def _build_live_config(cfg: dict) -> types.LiveConnectConfig:
 
 
 async def _execute_live_tool(fn_name: str, fn_args: dict, cfg: dict, cid: str, action_lock):
-    """Run a single ROYALTY tool asynchronously while preserving trading & mail guardrails."""
-    eff_name = fn_name
-    if fn_name == "prepare_order" and not cfg.get("trading_enabled") and not cfg.get("demo_mode"):
+    """Run a single ROYALTY tool asynchronously with self-healing tool/arg resolution & safety guardrails."""
+    eff_name, func, clean_args = main.resolve_tool_and_args(fn_name, fn_args)
+    if eff_name == "prepare_order" and not cfg.get("trading_enabled") and not cfg.get("demo_mode"):
         return eff_name, {"status": "error", "error": "Trading is OFF in Settings. Enable trading in Settings to prepare orders."}
-    if fn_name in desktop_tool.REGISTRY and not cfg.get("desktop_control_enabled", True):
+    if eff_name in desktop_tool.REGISTRY and not cfg.get("desktop_control_enabled", True):
         return eff_name, {"status": "blocked", "error": "Desktop cursor/keyboard control is paused in Settings."}
-    if fn_name == "send_mail" and cfg.get("confirm_before_send_mail"):
+    if eff_name == "send_mail" and cfg.get("confirm_before_send_mail"):
         eff_name = "create_draft"
-        outcome = await asyncio.to_thread(gmail_tool.create_draft, **fn_args)
+        outcome = await asyncio.to_thread(gmail_tool.create_draft, **{k: v for k, v in clean_args.items() if k in ("to", "subject", "body", "reply_to_id", "attachment_path")})
         if isinstance(outcome, dict):
             outcome["note"] = "Saved as a draft because 'confirm before sending' is ON in Settings."
         return eff_name, outcome
 
-    func = main.REGISTRY.get(fn_name)
     if not func:
         return eff_name, {"status": "error", "error": f"unknown tool {fn_name}"}
     try:
-        outcome = await asyncio.to_thread(func, **fn_args)
+        outcome = await asyncio.to_thread(func, **clean_args)
     except TypeError as e:
         outcome = {"status": "error", "error": f"bad arguments: {e}"}
     except Exception as e:
@@ -167,7 +166,7 @@ async def _execute_live_tool(fn_name: str, fn_args: dict, cfg: dict, cid: str, a
 
     entry = json.dumps({
         "time": datetime.datetime.now().isoformat(timespec="seconds"),
-        "tool": eff_name, "args": fn_args, "result": outcome, "conversation_id": cid,
+        "tool": eff_name, "args": clean_args, "result": outcome, "conversation_id": cid,
     })
 
     def _log():

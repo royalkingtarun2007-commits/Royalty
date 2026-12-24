@@ -17,6 +17,7 @@ import re
 import time
 import json
 import ctypes
+import difflib
 import datetime
 import subprocess
 import psutil
@@ -326,6 +327,28 @@ def _match_window_candidate(title, proc_name, hints, raw_key):
     return bool(rk and (rk in tl or rk in pl))
 
 
+def _strip_target_noise(raw: str) -> str:
+    s = re.sub(r"[.!?:]+$", "", (raw or "").strip().lower())
+    s = re.sub(r"^(?:the|my|app|website|site)\s+", "", s)
+    s = re.sub(r"\s+(?:app|application|website|web|site|tab|window|software|program)$", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def resolve_alias_key(raw: str, table: dict, cutoff: float = 0.76) -> str | None:
+    """Resolve an app or site alias even with spacing differences or minor spelling mistakes."""
+    clean = _strip_target_noise(raw)
+    if not clean:
+        return None
+    if clean in table:
+        return clean
+    compact = re.sub(r"[\s_-]+", "", clean)
+    for k in table:
+        if re.sub(r"[\s_-]+", "", k) == compact:
+            return k
+    hits = difflib.get_close_matches(clean, list(table.keys()), n=1, cutoff=cutoff)
+    return hits[0] if hits else None
+
+
 def _find_matching_window(target_key):
     """Locate a visible window handle matching target_key (process name or title), preferring non-ROYALTY exact EXEs."""
     try:
@@ -334,11 +357,13 @@ def _find_matching_window(target_key):
     except Exception:
         return None, ""
 
-    key = (target_key or "").strip().lower()
-    hints = PROCESS_HINTS.get(key)
+    key = _strip_target_noise(target_key)
+    canon_key = resolve_alias_key(key, PROCESS_HINTS, cutoff=0.78) or key
+    hints = PROCESS_HINTS.get(canon_key)
     exe_clean = []
     exe_royalty_tab = []
     title_hits = []
+    all_visible = []
 
     def _cb(hwnd, _):
         try:
@@ -356,7 +381,8 @@ def _find_matching_window(target_key):
                 pname = psutil.Process(pid).name().lower()
             except Exception:
                 pass
-            if _match_window_candidate(title, pname, hints, key):
+            all_visible.append((hwnd, title, pname))
+            if _match_window_candidate(title, pname, hints, canon_key):
                 if hints and hints[0] and pname == hints[0]:
                     if "royalty" in title.lower():
                         exe_royalty_tab.append((hwnd, title))
@@ -372,7 +398,21 @@ def _find_matching_window(target_key):
         return exe_clean[0]
     if title_hits:
         return title_hits[0]
-    return exe_royalty_tab[0] if exe_royalty_tab else (None, "")
+    if exe_royalty_tab:
+        return exe_royalty_tab[0]
+    # Fuzzy window title/process fallback when misspelled
+    if canon_key and len(canon_key) >= 3:
+        best_score, best_hit = 0.0, (None, "")
+        for hwnd, title, pname in all_visible:
+            if "royalty" in title.lower():
+                continue
+            tokens = re.findall(r"[a-z0-9]+", f"{title} {pname}".lower())
+            top = max((difflib.SequenceMatcher(None, canon_key, tk).ratio() for tk in tokens), default=0.0)
+            if top > best_score and top >= 0.78:
+                best_score, best_hit = top, (hwnd, title)
+        if best_hit[0]:
+            return best_hit
+    return None, ""
 
 
 def _bring_hwnd_to_front(hwnd):
@@ -663,13 +703,15 @@ def open_app_or_url(target, **_):
     if not raw:
         return {"status": "error", "error": "target cannot be empty"}
 
-    low = raw.lower()
+    low = _strip_target_noise(raw)
     if low == "royalty":
         ok = focus_royalty_window()
         return {"status": "ok" if ok else "error", "opened": "ROYALTY", "kind": "app", "switched_to": "ROYALTY"}
-    if low in URL_ALIASES:
+
+    url_key = resolve_alias_key(raw, URL_ALIASES, cutoff=0.78)
+    if url_key:
         try:
-            return _open_url_with_tab_reuse(URL_ALIASES[low], raw)
+            return _open_url_with_tab_reuse(URL_ALIASES[url_key], url_key)
         except Exception as e:
             return {"status": "error", "error": str(e)[:200]}
 
@@ -680,30 +722,31 @@ def open_app_or_url(target, **_):
         except Exception as e:
             return {"status": "error", "error": str(e)[:200]}
 
-    if low in APP_ALIASES:
-        cmd = APP_ALIASES[low]
+    app_key = resolve_alias_key(raw, APP_ALIASES, cutoff=0.76)
+    if app_key:
+        cmd = APP_ALIASES[app_key]
         try:
-            existing_hwnd, existing_title = _find_matching_window(low)
-            if existing_hwnd and low not in ("explorer", "notepad", "cmd", "terminal", "powershell"):
+            existing_hwnd, existing_title = _find_matching_window(app_key)
+            if existing_hwnd and app_key not in ("explorer", "notepad", "cmd", "terminal", "powershell"):
                 _bring_hwnd_to_front(existing_hwnd)
-                record_last_external("app", low, existing_title)
-                _log("switch_app", {"target": raw, "switched_to": existing_title})
-                return {"status": "ok", "opened": raw, "kind": "app", "switched_to": existing_title, "already_open": True}
+                record_last_external("app", app_key, existing_title)
+                _log("switch_app", {"target": raw, "resolved": app_key, "switched_to": existing_title})
+                return {"status": "ok", "opened": app_key, "kind": "app", "switched_to": existing_title, "already_open": True}
 
             if cmd.endswith(":"):
                 os.startfile(cmd)
             else:
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 subprocess.Popen(f'start "" "{cmd}"', shell=True, creationflags=flags)
-            switched = _switch_to_app_window([low, cmd.rstrip(":")], wait_sec=3.0)
-            record_last_external("app", low, switched or raw)
+            switched = _switch_to_app_window([app_key, cmd.rstrip(":")], wait_sec=3.0)
+            record_last_external("app", app_key, switched or app_key)
             _log("open_app", {"target": raw, "resolved": cmd, "switched_to": switched})
-            return {"status": "ok", "opened": raw, "kind": "app", "switched_to": switched or raw}
+            return {"status": "ok", "opened": app_key, "kind": "app", "switched_to": switched or app_key}
         except Exception as e:
             # Try Start Menu / Store AppID fallback if direct command/URI failed
-            ok_sa, sa_name = _launch_start_app(raw)
+            ok_sa, sa_name = _launch_start_app(app_key)
             if ok_sa:
-                switched = _switch_to_app_window([low, sa_name.lower()], wait_sec=3.0)
+                switched = _switch_to_app_window([app_key, sa_name.lower()], wait_sec=3.0)
                 _log("open_startapp", {"target": raw, "app": sa_name, "switched_to": switched})
                 return {"status": "ok", "opened": sa_name, "kind": "app", "switched_to": switched or sa_name}
             return {"status": "error", "error": f"Could not launch {raw}: {e}"}
@@ -797,6 +840,21 @@ def manage_files(action, path=".", query="", content="", **_):
         return {"status": "ok", "root": target, "matches": matches, "truncated": False}
 
     if act == "read":
+        if not os.path.isfile(target):
+            # Recover gracefully from minor filename typos inside the same folder
+            parent = os.path.dirname(target)
+            wanted = os.path.basename(target)
+            if os.path.isdir(parent) and wanted:
+                choices = [
+                    fn for fn in os.listdir(parent)
+                    if fn not in PROTECTED_FILES and os.path.isfile(os.path.join(parent, fn))
+                ]
+                hits = difflib.get_close_matches(wanted, choices, n=1, cutoff=0.72)
+                if hits:
+                    alt = os.path.join(parent, hits[0])
+                    blk, rsn = _is_protected_path(alt, write=False)
+                    if not blk:
+                        target = alt
         if not os.path.isfile(target):
             return {"status": "error", "error": f"File not found: {target}"}
         try:
