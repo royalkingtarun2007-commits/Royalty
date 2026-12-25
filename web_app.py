@@ -110,7 +110,7 @@ DEFAULT_SETTINGS = {
     "self_learning_enabled": True,
     "auto_code_evolution": True,
     "daily_auto_discover": True,
-    "inbox_safe_outreach": False,
+    "inbox_safe_outreach": True,
     "low_motion": False,
     "recording_mode": False,
     "terminal_ticker": False,
@@ -2438,6 +2438,15 @@ class OutreachDiscoverRequest(BaseModel):
     custom_query: str = ""
 
 
+class OutreachScheduleRequest(BaseModel):
+    enabled: bool = True
+    time_hhmm: str = "10:00"
+    count: int = 10
+    stage: str = "cold"
+    inbox_safe: bool = True
+    skip_sundays: bool = False
+
+
 class OutreachCompanyRequest(BaseModel):
     company: str = ""
     stage: str = "cold"
@@ -2497,6 +2506,23 @@ def api_outreach_mark_reply(req: OutreachCompanyRequest):
     return outreach_tool.mark_reply(company=req.company, reply_note=req.reply_note)
 
 
+@app.post("/api/outreach/schedule")
+def api_outreach_schedule(req: OutreachScheduleRequest):
+    return outreach_tool.set_schedule(
+        enabled=req.enabled,
+        time_hhmm=req.time_hhmm,
+        count=req.count,
+        stage=req.stage,
+        inbox_safe=req.inbox_safe,
+        skip_sundays=req.skip_sundays,
+    )
+
+
+@app.post("/api/outreach/sync_sent")
+def api_outreach_sync_sent():
+    return outreach_tool.sync_gmail_sent(max_check=20)
+
+
 def _startup_warmup_bg():
     try:
         cfg = load_settings()
@@ -2508,6 +2534,7 @@ def _startup_warmup_bg():
         voice.get_cached_live_greeting(vname, vspeed)
         local_vision.warmup()
         system_tool.laptop_status(include_processes=True)
+        outreach_tool.start_scheduler_thread()
     except Exception:
         pass
 

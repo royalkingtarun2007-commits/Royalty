@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import datetime
+import html as _html_mod
 import json
 import os
 import random
@@ -40,8 +41,17 @@ MAX_DAILY_SENDS = 20
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PLACEHOLDER_RE = re.compile(r"\[[A-Za-z0-9 _/-]{2,}\]")
-_BAD_EMAIL_PREFIXES = ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "postmaster", "privacy", "legal", "abuse", "gdpr", "dmca", "support@", "careers@", "jobs@")
-_BAD_EMAIL_DOMAINS = ("example.com", "sentry.io", "wixpress.com", "squarespace.com", "wordpress.org", "w3.org", "schema.org", "cloudflare.com", "googletagmanager.com", "google.com")
+_BAD_EMAIL_PREFIXES = (
+    "noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "postmaster",
+    "privacy", "legal", "abuse", "gdpr", "dmca", "support@", "careers@", "jobs@",
+    "jane@", "john@", "doe@", "demo@", "test@", "user@", "example@", "yourname@", "name@", "sample@", "fake@",
+)
+_BAD_EMAIL_DOMAINS = (
+    "example.com", "example.org", "example.net", "agency.com", "company.com", "domain.com",
+    "yoursite.com", "website.com", "sentry.io", "wixpress.com", "squarespace.com",
+    "wordpress.org", "w3.org", "schema.org", "cloudflare.com", "googletagmanager.com", "google.com",
+    "webflow.io", "wixsite.com", "elementor.com",
+)
 _SKIP_SCOUT_DOMAINS = {
     "linkedin.com", "facebook.com", "instagram.com", "twitter.com", "x.com", "youtube.com",
     "youtu.be", "tiktok.com", "pinterest.com", "reddit.com", "github.com", "medium.com",
@@ -68,13 +78,17 @@ _CAMPAIGN_STATE = {
     "target_count": 0,
     "processed_count": 0,
     "sent_count": 0,
+    "skipped_count": 0,
     "failed_count": 0,
     "current_company": "",
+    "next_company": "",
+    "next_email": "",
     "started_at": "",
     "next_send_at": 0.0,
     "last_result": "",
     "error": "",
 }
+_SCHEDULER_STARTED = False
 
 
 def _log_action(event: str, data: dict):
@@ -92,8 +106,23 @@ def _log_action(event: str, data: dict):
 
 
 def _load_state() -> dict:
+    default_sched = {
+        "enabled": False,
+        "time_hhmm": "10:00",
+        "count": 10,
+        "stage": "cold",
+        "inbox_safe": True,
+        "interval_sec": DEFAULT_INTERVAL_SEC,
+        "skip_sundays": False,
+        "armed_date": "",
+        "last_triggered_date": "",
+        "last_status": "",
+    }
     if not os.path.isfile(STATE_FILE):
-        return {"history": [], "sent_index": {}, "daily_sends": {}, "daily_discovered": {}, "updated_at": ""}
+        return {
+            "history": [], "sent_index": {}, "daily_sends": {},
+            "daily_discovered": {}, "schedule": dict(default_sched), "updated_at": "",
+        }
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -102,10 +131,15 @@ def _load_state() -> dict:
             data.setdefault("sent_index", {})
             data.setdefault("daily_sends", {})
             data.setdefault("daily_discovered", {})
+            sched = data.get("schedule") if isinstance(data.get("schedule"), dict) else {}
+            data["schedule"] = {**default_sched, **sched}
             return data
     except Exception:
         pass
-    return {"history": [], "sent_index": {}, "daily_sends": {}, "daily_discovered": {}, "updated_at": ""}
+    return {
+        "history": [], "sent_index": {}, "daily_sends": {},
+        "daily_discovered": {}, "schedule": dict(default_sched), "updated_at": "",
+    }
 
 
 def _norm_company(name: str) -> str:
@@ -368,15 +402,15 @@ def _detect_signals_from_html(html: str) -> dict:
                 contact_path = p
                 break
 
-    # Extract page / company title cleanly
+    # Extract page / company title cleanly (unescape HTML entities like &amp;)
     title = ""
     m_og = re.search(r'<meta[^>]+property=["\']og:site_name["\'][^>]+content=["\']([^"\']{2,60})["\']', html or "", re.I)
     if m_og:
-        title = m_og.group(1).strip()
+        title = _html_mod.unescape(m_og.group(1)).strip()
     else:
         m_tt = re.search(r"<title[^>]*>([^<]{2,90})</title>", html or "", re.I)
         if m_tt:
-            title = re.split(r"\s+[|\-–—:]\s+", m_tt.group(1).strip())[0].strip()
+            title = _html_mod.unescape(re.split(r"\s+[|\-–—:]\s+", m_tt.group(1).strip())[0]).strip()
 
     # Extract public non-junk business emails
     emails = []
@@ -675,7 +709,7 @@ def _has_already_sent(company: str, email: str, website: str, stage: str, csv_ro
     return False, ""
 
 
-def _record_sent_index(company: str, email: str, website: str, stage: str):
+def _record_sent_index(company: str, email: str, website: str, stage: str, increment_daily: bool = True):
     today_iso = datetime.date.today().isoformat()
     keys = _dedup_keys_for(company, email, website)
     with _LOCK:
@@ -686,12 +720,13 @@ def _record_sent_index(company: str, email: str, website: str, stage: str):
             if stage not in rec["stages"]:
                 rec["stages"].append(stage)
             rec["last_sent"] = today_iso
-        daily = st_data.setdefault("daily_sends", {})
-        daily[today_iso] = int(daily.get(today_iso, 0)) + 1
+        if increment_daily:
+            daily = st_data.setdefault("daily_sends", {})
+            daily[today_iso] = int(daily.get(today_iso, 0)) + 1
         _save_state(st_data)
 
 
-def _select_candidates(stage: str = "cold", company_filter: str = "", limit: int = 10) -> list[dict]:
+def _select_candidates(stage: str = "cold", company_filter: str = "", limit: int | None = 10) -> list[dict]:
     rows, _ = load_prospects()
     st = (stage or "cold").strip().lower()
     filt = (company_filter or "").strip().lower()
@@ -709,6 +744,8 @@ def _select_candidates(stage: str = "cold", company_filter: str = "", limit: int
             continue
         sent_d = r.get("date_sent", "")
         nxt = (r.get("next_step") or "").lower()
+        if nxt.startswith("skipped:") or "already in gmail sent" in nxt:
+            continue
         eff_st = "followup1" if st == "due" else st
         dup, _ = _has_already_sent(r.get("company", ""), r.get("_email", ""), r.get("website", ""), eff_st, csv_row=r)
         if dup:
@@ -727,6 +764,8 @@ def _select_candidates(stage: str = "cold", company_filter: str = "", limit: int
             continue
         if dom:
             seen_domains.add(dom)
+    if limit is None:
+        return selected
     cap = max(1, min(50, int(limit or 10)))
     return selected[:cap]
 
@@ -768,7 +807,7 @@ def _dispatch_one_row(
                 try:
                     existing_mail = gmail_tool.search_mails(f"in:sent to:{comp['to']}", max_results=1)
                     if existing_mail.get("status") == "ok" and existing_mail.get("count", 0) > 0:
-                        _record_sent_index(comp["company"], comp["to"], row.get("website", ""), eff_st)
+                        _record_sent_index(comp["company"], comp["to"], row.get("website", ""), eff_st, increment_daily=False)
                         if not row.get("date_sent"):
                             _update_prospect_row(row["_row_index"], {"date_sent": today_iso, "next_step": "Already in Gmail Sent"})
                         return {"status": "skipped_duplicate", "company": comp["company"], "to": comp["to"], "error": f"Gmail Sent already has a message to {comp['to']}"}
@@ -821,26 +860,35 @@ def _dispatch_one_row(
     return {**res, "company": comp["company"], "to": comp["to"], "stage": comp["stage"], "subject": comp["subject"]}
 
 
-def _campaign_loop(queue_rows: list[dict], stage: str, mode: str, interval_sec: int, inspect_live: bool, inbox_safe: bool, check_mx: bool):
+def _campaign_loop(queue_rows: list[dict], target_sends: int, stage: str, mode: str, interval_sec: int, inspect_live: bool, inbox_safe: bool, check_mx: bool):
     try:
-        total = len(queue_rows)
+        sent_ok = 0
+        total_pool = len(queue_rows)
         for i, row in enumerate(queue_rows):
-            if _STOP_EV.is_set():
+            if _STOP_EV.is_set() or sent_ok >= target_sends:
                 break
             comp_name = row.get("company", "")
             with _LOCK:
                 _CAMPAIGN_STATE["current_company"] = comp_name
                 _CAMPAIGN_STATE["next_send_at"] = 0.0
+                _CAMPAIGN_STATE["next_company"] = ""
+                _CAMPAIGN_STATE["next_email"] = ""
 
             res = _dispatch_one_row(row, stage=stage, mode=mode, inspect_live=inspect_live, inbox_safe=inbox_safe, check_mx=check_mx)
             st_val = res.get("status")
             ok = st_val in ("sent", "draft_saved")
+            if ok:
+                sent_ok += 1
+
+            # Find next eligible company in pool for countdown display
+            nxt_row = queue_rows[i + 1] if (i + 1 < total_pool and sent_ok < target_sends) else None
             with _LOCK:
                 _CAMPAIGN_STATE["processed_count"] += 1
                 if ok:
-                    _CAMPAIGN_STATE["sent_count"] += 1
-                    _CAMPAIGN_STATE["last_result"] = f"{st_val.upper()}: {comp_name} ({res.get('to')})"
+                    _CAMPAIGN_STATE["sent_count"] = sent_ok
+                    _CAMPAIGN_STATE["last_result"] = f"{st_val.upper()} ({sent_ok}/{target_sends}): {comp_name} ({res.get('to')})"
                 elif st_val and st_val.startswith("skipped"):
+                    _CAMPAIGN_STATE["skipped_count"] += 1
                     _CAMPAIGN_STATE["last_result"] = f"SKIPPED ({comp_name}): {res.get('error', '')[:100]}"
                 else:
                     _CAMPAIGN_STATE["failed_count"] += 1
@@ -851,19 +899,25 @@ def _campaign_loop(queue_rows: list[dict], stage: str, mode: str, interval_sec: 
             if (not ok and any(k in err_l for k in ("credentials.json", "oauth", "invalid_grant", "token"))) or st_val == "rate_capped":
                 break
 
-            if i < total - 1 and not _STOP_EV.is_set() and ok:
+            if ok and sent_ok < target_sends and i < total_pool - 1 and not _STOP_EV.is_set():
                 # Strict minimum >= 120s gap + human-like 8-35s jitter when in standard 2m mode to avoid spam fingerprinting
                 jitter = random.randint(8, 35) if interval_sec >= 120 else 0
                 wait_until = time.time() + interval_sec + jitter
                 with _LOCK:
                     _CAMPAIGN_STATE["next_send_at"] = wait_until
+                    _CAMPAIGN_STATE["next_company"] = (nxt_row or {}).get("company", "")
+                    _CAMPAIGN_STATE["next_email"] = (nxt_row or {}).get("_email", "")
                 while not _STOP_EV.is_set() and time.time() < wait_until:
                     time.sleep(min(0.5, max(0.05, wait_until - time.time())))
     finally:
         with _LOCK:
             _CAMPAIGN_STATE["running"] = False
             _CAMPAIGN_STATE["current_company"] = ""
+            _CAMPAIGN_STATE["next_company"] = ""
+            _CAMPAIGN_STATE["next_email"] = ""
             _CAMPAIGN_STATE["next_send_at"] = 0.0
+            if not _STOP_EV.is_set() and _CAMPAIGN_STATE["sent_count"] > 0:
+                _CAMPAIGN_STATE["last_result"] = f"Completed: sent {_CAMPAIGN_STATE['sent_count']}/{_CAMPAIGN_STATE['target_count']} email(s)."
 
 
 def start_outreach(
@@ -887,10 +941,12 @@ def start_outreach(
 
     md = "draft" if str(mode or "").strip().lower() == "draft" else "send"
     gap = max(1, int(interval_sec or DEFAULT_INTERVAL_SEC))
-    queue_rows = _select_candidates(stage=stage, company_filter=company_filter, limit=limit)
-    if not queue_rows:
-        return {"status": "error", "error": f"No eligible unsent prospects with email found for stage '{stage}'."}
+    want = max(1, min(MAX_DAILY_SENDS if md == "send" else 50, int(limit or 10)))
+    all_candidates = _select_candidates(stage=stage, company_filter=company_filter, limit=None)
+    if not all_candidates:
+        return {"status": "error", "error": f"No eligible unsent prospects with email found for stage '{stage}'. Click 'Find 10 New Leads' first."}
 
+    target_sends = min(want, len(all_candidates))
     _STOP_EV.clear()
     with _LOCK:
         _CAMPAIGN_STATE.update({
@@ -898,20 +954,23 @@ def start_outreach(
             "mode": md,
             "stage": stage,
             "interval_sec": gap,
-            "target_count": len(queue_rows),
+            "target_count": target_sends,
             "processed_count": 0,
             "sent_count": 0,
+            "skipped_count": 0,
             "failed_count": 0,
-            "current_company": queue_rows[0].get("company", ""),
+            "current_company": all_candidates[0].get("company", ""),
+            "next_company": all_candidates[0].get("company", ""),
+            "next_email": all_candidates[0].get("_email", ""),
             "started_at": datetime.datetime.now().strftime("%H:%M:%S"),
             "next_send_at": 0.0,
-            "last_result": f"Started {len(queue_rows)} {md}(s) with {gap}s+ gap...",
+            "last_result": f"Starting {target_sends} {md}(s) with {gap}s+ gap...",
             "error": "",
         })
 
     _RUNNER_THREAD = threading.Thread(
         target=_campaign_loop,
-        args=(queue_rows, stage, md, gap, bool(inspect_live), bool(inbox_safe), bool(check_mx)),
+        args=(all_candidates, target_sends, stage, md, gap, bool(inspect_live), bool(inbox_safe), bool(check_mx)),
         daemon=True,
         name="royalty-outreach-runner",
     )
@@ -920,10 +979,11 @@ def start_outreach(
         "status": "started",
         "mode": md,
         "stage": stage,
-        "queued": len(queue_rows),
+        "queued": target_sends,
+        "pool": len(all_candidates),
         "interval_sec": gap,
-        "first_prospect": queue_rows[0].get("company"),
-        "companies": [r.get("company") for r in queue_rows],
+        "first_prospect": all_candidates[0].get("company"),
+        "companies": [r.get("company") for r in all_candidates[:target_sends]],
     }
 
 
@@ -978,10 +1038,12 @@ _SCOUT_QUERIES = [
 ]
 
 
-def _pick_best_company_email(emails: list[str], dom: str) -> str:
+def _pick_best_company_email(emails: list[str], dom: str, require_domain_match: bool = True) -> str:
     if not emails:
         return ""
     same_dom = [e for e in emails if _root_domain(e) == dom]
+    if require_domain_match and not same_dom:
+        return ""
     pool = same_dom or emails
     pref_order = ("hello@", "contact@", "newbiz@", "info@", "sales@", "hi@", "team@")
     for pref in pref_order:
@@ -994,7 +1056,7 @@ def _pick_best_company_email(emails: list[str], dom: str) -> str:
 def _verify_candidate_company(url: str) -> dict | None:
     """Verify a discovered URL is a real B2B/agency company with live inquiry form need & valid MX email."""
     dom = _root_domain(url)
-    if not dom or dom in _SKIP_SCOUT_DOMAINS or "." not in dom:
+    if not dom or dom in _SKIP_SCOUT_DOMAINS or dom in _BAD_EMAIL_DOMAINS or "." not in dom:
         return None
     base = f"https://{dom}"
     home_html, final_url = _fetch_html_fast(base, timeout=4.5)
@@ -1002,7 +1064,11 @@ def _verify_candidate_company(url: str) -> dict | None:
         return None
 
     sig_home = _detect_signals_from_html(home_html)
-    company = (sig_home.get("site_title") or dom.split(".")[0].capitalize()).strip()[:60]
+    raw_title = (sig_home.get("site_title") or "").strip()
+    if not raw_title or len(raw_title) > 38 or " & " in raw_title or " for " in raw_title.lower():
+        company = dom.split(".")[0].replace("-", " ").title()
+    else:
+        company = raw_title
     if any(bad in company.lower() for bad in ("top 10", "best agencies", "directory", "clutch", "upwork", "linkedin", "just a moment", "attention required")):
         return None
 
@@ -1016,7 +1082,7 @@ def _verify_candidate_company(url: str) -> dict | None:
 
     sig_c = _detect_signals_from_html(c_html) if c_html else {}
     all_emails = list(sig_home.get("emails") or []) + list(sig_c.get("emails") or [])
-    email = _pick_best_company_email(all_emails, dom)
+    email = _pick_best_company_email(all_emails, dom, require_domain_match=True)
     if not email:
         return None
 
@@ -1166,6 +1232,144 @@ def mark_reply(company: str, reply_note: str = "Replied") -> dict:
     return {"status": "ok" if ok else "error", "company": hit.get("company"), "reply": reply_note}
 
 
+def sync_gmail_sent(max_check: int = 20) -> dict:
+    """Check pending CSV emails against Gmail Sent so previously contacted firms are marked without consuming daily quota."""
+    if not os.path.exists(gmail_tool.TOKEN_FILE):
+        return {"status": "ok", "synced": 0, "reason": "Gmail OAuth token not connected yet"}
+    rows, fieldnames = load_prospects()
+    res = gmail_tool.search_mails("in:sent", max_results=min(20, max(10, int(max_check or 20))))
+    if res.get("status") != "ok":
+        return {"status": "error", "error": res.get("error", "Gmail Sent read failed")}
+    today_iso = datetime.date.today().isoformat()
+    sent_blobs = []
+    for m in res.get("messages") or []:
+        blob = " ".join([m.get("subject", ""), m.get("snippet", ""), m.get("body_excerpt", "")]).lower()
+        sent_blobs.append(blob)
+    marked = []
+    changed = False
+    for r in rows:
+        if r.get("date_sent") or not r["_has_email"]:
+            continue
+        em = r["_email"].lower()
+        comp_l = r.get("company", "").lower()
+        hit = any((comp_l and len(comp_l) >= 4 and comp_l in b) or (em in b) for b in sent_blobs)
+        if hit:
+            r["date_sent"] = today_iso
+            r["next_step"] = "Already in Gmail Sent"
+            _record_sent_index(r.get("company", ""), em, r.get("website", ""), "cold", increment_daily=False)
+            marked.append(r.get("company"))
+            changed = True
+    if changed:
+        _save_prospects(rows, fieldnames)
+    return {"status": "ok", "synced": len(marked), "companies": marked}
+
+
+def get_schedule() -> dict:
+    return dict(_load_state().get("schedule") or {})
+
+
+def set_schedule(
+    enabled: bool = True,
+    time_hhmm: str = "10:00",
+    count: int = 10,
+    stage: str = "cold",
+    inbox_safe: bool = True,
+    skip_sundays: bool = False,
+) -> dict:
+    """Save persistent daily auto-send schedule (e.g. 10:00 AM for 10 or 20 emails with 2m gap)."""
+    raw_t = (time_hhmm or "10:00").strip()
+    m = re.match(r"^(\d{1,2}):(\d{2})$", raw_t)
+    if not m:
+        return {"status": "error", "error": "Time must be in HH:MM 24-hour format (e.g. 09:30 or 14:00)."}
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return {"status": "error", "error": "Invalid hour or minute."}
+    hhmm = f"{hh:02d}:{mm:02d}"
+    cnt = max(1, min(MAX_DAILY_SENDS, int(count or 10)))
+    st_val = stage if stage in ("cold", "followup1", "due", "breakup") else "cold"
+
+    now = datetime.datetime.now()
+    sched_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    armed_date = now.date().isoformat() if now <= sched_dt else (now.date() + datetime.timedelta(days=1)).isoformat()
+
+    with _LOCK:
+        sd = _load_state()
+        sd["schedule"] = {
+            **sd.get("schedule", {}),
+            "enabled": bool(enabled),
+            "time_hhmm": hhmm,
+            "count": cnt,
+            "stage": st_val,
+            "inbox_safe": bool(inbox_safe),
+            "interval_sec": DEFAULT_INTERVAL_SEC,
+            "skip_sundays": bool(skip_sundays),
+            "armed_date": armed_date,
+            "last_status": f"{'Scheduled daily at ' + hhmm if enabled else 'Schedule paused'} ({cnt} emails, 2m gap)",
+        }
+        _save_state(sd)
+    _log_action("outreach_schedule", {"enabled": bool(enabled), "time": hhmm, "count": cnt, "armed_date": armed_date})
+    return {"status": "ok", "schedule": sd["schedule"]}
+
+
+def _scheduler_tick(now: datetime.datetime | None = None) -> dict | None:
+    """Check if persistent scheduled outreach should launch now (runs in tray daemon)."""
+    dt = now or datetime.datetime.now()
+    sd = _load_state()
+    sc = sd.get("schedule") or {}
+    if not sc.get("enabled"):
+        return None
+    if sc.get("skip_sundays") and dt.weekday() == 6:
+        return None
+    today_iso = dt.date().isoformat()
+    if sc.get("last_triggered_date") == today_iso:
+        return None
+    armed = sc.get("armed_date") or today_iso
+    if today_iso < armed:
+        return None
+    if dt.strftime("%H:%M") < (sc.get("time_hhmm") or "10:00"):
+        return None
+    with _LOCK:
+        if _CAMPAIGN_STATE["running"]:
+            return None
+        sd2 = _load_state()
+        sd2["schedule"]["last_triggered_date"] = today_iso
+        sd2["schedule"]["last_status"] = f"Triggered daily run on {today_iso} at {dt.strftime('%H:%M')}"
+        _save_state(sd2)
+
+    cnt = max(1, min(MAX_DAILY_SENDS, int(sc.get("count") or 10)))
+    # Top up discovered leads first if unsent pool is below target count
+    try:
+        cur_cands = _select_candidates(stage=sc.get("stage", "cold"), limit=None)
+        if len(cur_cands) < cnt:
+            discover_daily_leads(target_count=10)
+    except Exception:
+        pass
+    return start_outreach(
+        stage=sc.get("stage", "cold"),
+        mode="send",
+        limit=cnt,
+        interval_sec=DEFAULT_INTERVAL_SEC,
+        inbox_safe=bool(sc.get("inbox_safe", True)),
+    )
+
+
+def start_scheduler_thread():
+    global _SCHEDULER_STARTED
+    if _SCHEDULER_STARTED:
+        return
+    _SCHEDULER_STARTED = True
+
+    def _loop():
+        while True:
+            try:
+                _scheduler_tick()
+            except Exception:
+                pass
+            time.sleep(20)
+
+    threading.Thread(target=_loop, daemon=True, name="royalty-outreach-scheduler").start()
+
+
 def get_outreach_status() -> dict:
     rows, _ = load_prospects()
     st_data = _load_state()
@@ -1178,7 +1382,12 @@ def get_outreach_status() -> dict:
 
     with_email = [r for r in rows if r["_has_email"]]
     sent_rows = [r for r in rows if r.get("date_sent")]
-    unsent_email = [r for r in with_email if not r.get("date_sent") and not r.get("reply")]
+    unsent_email = [
+        r for r in with_email
+        if not r.get("date_sent")
+        and not r.get("reply")
+        and not (r.get("next_step") or "").lower().startswith(("skipped:", "already in gmail sent"))
+    ]
     due_followups = [r for r in with_email if r["_due_followup"]]
     linkedin_only = [r for r in rows if not r["_has_email"]]
 
@@ -1204,6 +1413,7 @@ def get_outreach_status() -> dict:
             "daily_discovered_today": daily_disc,
         },
         "campaign": camp,
+        "schedule": st_data.get("schedule") or {},
         "history": (st_data.get("history") or [])[:25],
         "prospects": [
             {
@@ -1231,14 +1441,16 @@ def prospect_outreach(
     company: str = "",
     stage: str = "cold",
     mode: str = "send",
-    limit: int = 5,
+    limit: int = 10,
     interval_sec: int = DEFAULT_INTERVAL_SEC,
     reply_note: str = "",
     niches: str = "",
     inbox_safe: bool = False,
+    schedule_time: str = "",
+    schedule_enabled: bool = True,
     **_,
 ) -> dict:
-    """Manage lead-router prospect-list.csv Gmail outreach: status, preview, discover, start (2m paced), send_one, stop, enrich, mark_reply."""
+    """Manage lead-router prospect-list.csv Gmail outreach: status, preview, discover, schedule, start (2m paced), send_one, stop, sync_sent, enrich, mark_reply."""
     act = (action or "status").strip().lower()
     if act == "status":
         st = get_outreach_status()
@@ -1247,9 +1459,20 @@ def prospect_outreach(
             "status": "ok",
             "summary": st["summary"],
             "campaign": st["campaign"],
-            "next_pending": [p["company"] for p in st["prospects"] if p["has_email"] and not p["date_sent"]][:8],
+            "schedule": st["schedule"],
+            "next_pending": [p["company"] for p in st["prospects"] if p["has_email"] and not p["date_sent"] and not p["next_step"].lower().startswith("skipped:")][:8],
             "recent_history": st["history"][:6],
         }
+    if act == "schedule":
+        return set_schedule(
+            enabled=bool(schedule_enabled),
+            time_hhmm=schedule_time or "10:00",
+            count=limit or 10,
+            stage=stage or "cold",
+            inbox_safe=bool(inbox_safe),
+        )
+    if act == "sync_sent":
+        return sync_gmail_sent(max_check=20)
     if act in ("discover", "find_leads", "scout", "search_leads"):
         return discover_daily_leads(target_count=limit or 10, niches=niches, custom_query=company)
     if act == "preview":
@@ -1299,17 +1522,19 @@ TOOL_SPECS = [
         "type": "function",
         "function": {
             "name": "prospect_outreach",
-            "description": "Discover daily B2B leads, check deliverability & send/draft prospect-list.csv emails once per firm with 2-min gap.",
+            "description": "Discover daily B2B leads, schedule daily auto-send time, sync Gmail sent & send emails once per firm with 2m gap.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["status", "discover", "preview", "start", "stop", "send_one", "enrich", "mark_reply"]},
+                    "action": {"type": "string", "enum": ["status", "discover", "schedule", "sync_sent", "preview", "start", "stop", "send_one", "enrich", "mark_reply"]},
                     "company": {"type": "string", "description": "Optional agency name filter or custom search"},
                     "stage": {"type": "string", "enum": ["cold", "followup1", "breakup", "due", "auto"]},
                     "mode": {"type": "string", "enum": ["send", "draft"]},
-                    "limit": {"type": "integer", "description": "Max prospects to discover or process (default 10)"},
+                    "limit": {"type": "integer", "description": "Emails per run (e.g. 10 or 20)"},
                     "interval_sec": {"type": "integer", "description": "Seconds gap between sends (default 120)"},
                     "inbox_safe": {"type": "boolean", "description": "Single-link mode to avoid spam/promotions"},
+                    "schedule_time": {"type": "string", "description": "Daily HH:MM 24h time for action=schedule (e.g. '10:00')"},
+                    "schedule_enabled": {"type": "boolean", "description": "Enable/pause daily schedule"},
                     "reply_note": {"type": "string"},
                 },
                 "required": ["action"],
