@@ -22,6 +22,8 @@ jobs_state.json
 actions.jsonl
 experience_memory.json
 experience_memory.json.tmp
+outreach_state.json
+outreach_state.json.tmp
 dynamic_tools/
 evolution_backups/
 

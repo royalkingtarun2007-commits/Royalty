@@ -226,6 +226,7 @@ function renderAllPanels() {
   if (currentView === 'memory') renderMemoryView();
   if (currentView === 'brains') renderBrainsView();
   if (currentView === 'evolution') renderEvolutionView();
+  if (currentView === 'outreach') renderOutreachView();
   if (currentView === 'settings') renderSettingsView();
 }
 
@@ -243,6 +244,8 @@ function switchView(view) {
     renderAttendanceView();
   } else if (view === 'jobs') {
     renderJobsView();
+  } else if (view === 'outreach') {
+    renderOutreachView();
   } else if (view === 'history') {
     renderHistoryView();
   } else if (view === 'memory') {
@@ -4247,6 +4250,185 @@ async function evoRollback(backupName) {
   })).json();
   await renderEvolutionView();
   _setEvoStatus(res.status === 'ok' ? `Restored ${res.restored_file}` : (res.error || 'Rollback failed'));
+}
+
+// ---------------- Lead Router Outreach Pipeline ----------------
+let _outreachTimer = null;
+let _outreachPreviewCache = null;
+
+function _setOutreachStatus(msg) {
+  const el = document.getElementById('outreachStatusMsg');
+  if (el) el.textContent = msg || '';
+}
+
+async function renderOutreachView() {
+  const body = document.getElementById('outreachBody');
+  if (!body) return;
+  if (_outreachTimer) { clearTimeout(_outreachTimer); _outreachTimer = null; }
+
+  let data = null;
+  try {
+    data = await (await fetch('/api/outreach/status')).json();
+  } catch (e) {
+    body.innerHTML = `<div class="card"><div class="card-title">Failed to load outreach pipeline</div></div>`;
+    return;
+  }
+
+  const sm = data.summary || {};
+  const camp = data.campaign || {};
+  const rows = data.prospects || [];
+  const nextIn = camp.next_send_in_s || 0;
+  const mm = String(Math.floor(nextIn / 60)).padStart(2, '0');
+  const ss = String(nextIn % 60).padStart(2, '0');
+
+  if (camp.running && currentView === 'outreach') {
+    _outreachTimer = setTimeout(() => {
+      if (currentView === 'outreach') renderOutreachView();
+    }, 4000);
+  }
+
+  body.innerHTML = `
+  <div class="card" style="margin-bottom:14px;">
+    <div class="card-head">
+      <div>
+        <div class="card-title">Automated Client Outreach · Lead Router</div>
+        <div style="font-size:12px; color:var(--muted); margin-top:2px;">Live website stack checks + tailored templates from <span class="mono">sales/prospect-list.csv</span> with a strict <strong>2-minute (120s)</strong> gap between each compose &amp; send.</div>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <span class="mono" id="outreachStatusMsg" style="font-size:11.5px; color:var(--accent);">${esc(camp.last_result || '')}</span>
+        <button class="btn btn-sm" onclick="renderOutreachView()">Refresh</button>
+      </div>
+    </div>
+
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:10px; margin:8px 0 12px;">
+      <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Total Prospects</div><div class="mono" style="font-size:19px; font-weight:700;">${sm.total || 0}</div></div>
+      <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Ready Emails</div><div class="mono" style="font-size:19px; font-weight:700; color:var(--accent);">${sm.unsent_with_email || 0} / ${sm.with_email || 0}</div></div>
+      <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">LinkedIn-Only</div><div class="mono" style="font-size:19px; font-weight:700;">${sm.linkedin_only || 0}</div></div>
+      <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Sent</div><div class="mono" style="font-size:19px; font-weight:700; color:var(--ok, #4ade80);">${sm.sent_total || 0}</div></div>
+      <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Follow-Up Due</div><div class="mono" style="font-size:19px; font-weight:700;">${sm.due_followups || 0}</div></div>
+    </div>
+
+    <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+      <select id="outreachStageSel" style="padding:6px 10px;">
+        <option value="cold">Cold Email #1 (Unsent)</option>
+        <option value="followup1">Follow-Up #2 (3-4d)</option>
+        <option value="due">Due Follow-Ups Only</option>
+        <option value="breakup">Final Touch #3</option>
+      </select>
+      <input id="outreachLimitInp" type="number" min="1" max="45" value="10" style="width:82px;" title="Max prospects this run" />
+      <input id="outreachFilterInp" placeholder="Filter company (optional)" style="width:180px;" />
+      ${camp.running
+        ? `<span class="pill ok mono">Running · ${camp.processed_count}/${camp.target_count} · ${nextIn ? `Next in ${mm}:${ss}` : `Working ${esc(camp.current_company || '')}`}</span>
+           <button class="btn btn-sm" onclick="outreachStop()">Pause / Stop</button>`
+        : `<button class="btn btn-sm btn-primary" onclick="outreachStart('send')">Start Auto-Send (2m gap)</button>
+           <button class="btn btn-sm" onclick="outreachStart('draft')">Stage Drafts (2m gap)</button>`}
+      <button class="btn btn-sm" onclick="outreachEnrich()">Find Missing Emails</button>
+    </div>
+  </div>
+
+  ${_outreachPreviewCache ? `<div class="card" style="margin-bottom:14px; border-color:var(--accent);">
+    <div class="card-head">
+      <div>
+        <div class="card-title">Live Email Preview · ${esc(_outreachPreviewCache.company)} (${esc(_outreachPreviewCache.stage)})</div>
+        <div class="mono" style="font-size:11.5px; color:var(--muted); margin-top:2px;">To: ${esc(_outreachPreviewCache.to || 'No email yet')} · Live scan: ${_outreachPreviewCache.live_signals?.live_checked ? 'Verified live' : 'CSV fallback'} (${esc(_outreachPreviewCache.live_signals?.form_type || '')} on ${esc(_outreachPreviewCache.live_signals?.contact_path || '')})</div>
+      </div>
+      <div style="display:flex; gap:6px;">
+        <button class="btn btn-sm btn-primary" onclick="outreachSendOne('${esc(_outreachPreviewCache.company)}','send')">Send Now</button>
+        <button class="btn btn-sm" onclick="outreachSendOne('${esc(_outreachPreviewCache.company)}','draft')">Save Draft</button>
+        <button class="btn btn-sm" onclick="_outreachPreviewCache=null; renderOutreachView()">Close</button>
+      </div>
+    </div>
+    <div class="mono" style="font-size:12.5px; font-weight:600; margin-bottom:8px;">Subject: ${esc(_outreachPreviewCache.subject)}</div>
+    <pre style="white-space:pre-wrap; font-family:inherit; font-size:13px; line-height:1.55; margin:0; padding:10px 12px; border:1px solid var(--border); border-radius:10px;">${esc(_outreachPreviewCache.body)}</pre>
+  </div>` : ''}
+
+  <div class="card">
+    <div class="card-head"><span class="card-title">Prospect Tracker (${rows.length})</span></div>
+    <div style="overflow-x:auto;">
+      <table style="width:100%; border-collapse:collapse; font-size:12px;">
+        <thead><tr style="text-align:left; color:var(--muted); border-bottom:1px solid var(--border);">
+          <th style="padding:7px 4px;">Company</th><th>Contact</th><th>Email / LinkedIn</th><th>Sent</th><th>Next Step</th><th>Actions</th>
+        </tr></thead>
+        <tbody>
+        ${rows.map(r => `<tr style="border-bottom:1px solid var(--border);">
+          <td style="padding:7px 4px; font-weight:600;">${esc(r.company)}<div style="font-size:11px; color:var(--muted); font-weight:400;">${esc((r.personal_note || '').slice(0, 64))}</div></td>
+          <td>${esc(r.contact_name)}<div style="font-size:11px; color:var(--muted);">${esc(r.role)}</div></td>
+          <td class="mono" style="font-size:11.5px;">${r.has_email ? esc(r.email) : `<span style="color:var(--muted);">LinkedIn only</span>`}</td>
+          <td class="mono">${esc(r.date_sent || '-')}</td>
+          <td>${r.reply ? `<span class="pill ok">${esc(r.reply)}</span>` : esc(r.next_step || '-')}</td>
+          <td style="white-space:nowrap;">
+            ${r.has_email ? `<button class="btn btn-sm" onclick="outreachPreview('${esc(r.company)}')">Preview</button>
+            <button class="btn btn-sm" onclick="outreachSendOne('${esc(r.company)}','send')">Send</button>` : ''}
+            ${!r.reply && r.date_sent ? `<button class="btn btn-sm" onclick="outreachMarkReply('${esc(r.company)}')">Replied</button>` : ''}
+          </td>
+        </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>
+  </div>`;
+}
+
+async function outreachPreview(company) {
+  _setOutreachStatus(`Checking ${company} live & composing...`);
+  const stage = document.getElementById('outreachStageSel')?.value || 'cold';
+  const res = await (await fetch('/api/outreach/preview', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ company, stage }),
+  })).json();
+  if (res.status === 'ok') {
+    _outreachPreviewCache = res;
+  }
+  await renderOutreachView();
+  _setOutreachStatus(res.status === 'ok' ? `Preview ready for ${company}` : (res.error || 'Preview error'));
+}
+
+async function outreachStart(mode) {
+  const stage = document.getElementById('outreachStageSel')?.value || 'cold';
+  const limit = parseInt(document.getElementById('outreachLimitInp')?.value || '10', 10) || 10;
+  const company = (document.getElementById('outreachFilterInp')?.value || '').trim();
+  _setOutreachStatus('Starting 2-minute paced outreach...');
+  const res = await (await fetch('/api/outreach/start', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ stage, mode, limit, interval_sec: 120, company }),
+  })).json();
+  await renderOutreachView();
+  _setOutreachStatus(res.status === 'started' ? `Queued ${res.queued} ${mode}(s) · 120s gap` : (res.error || 'Start failed'));
+}
+
+async function outreachStop() {
+  await fetch('/api/outreach/stop', { method: 'POST' });
+  await renderOutreachView();
+  _setOutreachStatus('Outreach paused');
+}
+
+async function outreachSendOne(company, mode) {
+  const stage = document.getElementById('outreachStageSel')?.value || 'cold';
+  _setOutreachStatus(`${mode === 'draft' ? 'Staging draft' : 'Sending'} for ${company}...`);
+  const res = await (await fetch('/api/outreach/send_one', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ company, stage, mode }),
+  })).json();
+  await renderOutreachView();
+  _setOutreachStatus(res.status === 'sent' || res.status === 'draft_saved' ? `${res.status}: ${company}` : (res.error || 'Failed'));
+}
+
+async function outreachEnrich() {
+  _setOutreachStatus('Scanning LinkedIn-only sites for public emails...');
+  const res = await (await fetch('/api/outreach/enrich', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ limit: 10 }),
+  })).json();
+  await renderOutreachView();
+  _setOutreachStatus(res.status === 'ok' ? `Found ${res.updated} new email(s)` : (res.error || 'Done'));
+}
+
+async function outreachMarkReply(company) {
+  await fetch('/api/outreach/mark_reply', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ company, reply_note: 'Replied' }),
+  });
+  await renderOutreachView();
+  _setOutreachStatus(`Marked ${company} replied`);
 }
 
 // ---------------- Keyboard Shortcuts (Section 14) ----------------

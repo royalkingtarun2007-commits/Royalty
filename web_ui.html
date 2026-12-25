@@ -57,6 +57,10 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/></svg>
           <span class="nav-label">Jobs &amp; Apply</span>
         </button>
+        <button class="nav-item" data-view="outreach" onclick="switchView('outreach')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+          <span class="nav-label">Outreach</span>
+        </button>
         <button class="nav-item" data-view="history" onclick="switchView('history')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
           <span class="nav-label">History</span>
@@ -217,6 +221,11 @@
         <!-- VIEW 2C: JOB HUNTER & AUTO-APPLY -->
         <section class="view" id="view-jobs" aria-label="Job Hunter & Auto-Apply">
           <div class="view-scroll" style="max-width:1040px; width:100%; margin:0 auto;" id="jobsBody"></div>
+        </section>
+
+        <!-- VIEW 2D: LEAD ROUTER OUTREACH -->
+        <section class="view" id="view-outreach" aria-label="Client Outreach">
+          <div class="view-scroll" style="max-width:1060px; width:100%; margin:0 auto;" id="outreachBody"></div>
         </section>
 
         <!-- VIEW 3: HISTORY -->

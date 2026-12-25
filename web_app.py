@@ -47,6 +47,7 @@ import desktop_tool
 import whatsapp_tool
 import attendance_tool
 import jobs_tool
+import outreach_tool
 import evolution_tool
 import local_vision
 import cross_check
@@ -2388,6 +2389,62 @@ def api_evolution_delete_tool(tool_name: str):
 @app.post("/api/evolution/rollback")
 def api_evolution_rollback(req: EvolutionRollbackRequest):
     return evolution_tool.rollback_upgrade(req.backup_name)
+
+
+class OutreachStartRequest(BaseModel):
+    stage: str = "cold"
+    mode: str = "send"
+    limit: int = 10
+    interval_sec: int = 120
+    company: str = ""
+
+
+class OutreachCompanyRequest(BaseModel):
+    company: str = ""
+    stage: str = "cold"
+    mode: str = "send"
+    reply_note: str = "Replied"
+
+
+@app.get("/api/outreach/status")
+def api_outreach_status():
+    return outreach_tool.get_outreach_status()
+
+
+@app.post("/api/outreach/preview")
+def api_outreach_preview(req: OutreachCompanyRequest):
+    return outreach_tool.prospect_outreach(action="preview", company=req.company, stage=req.stage)
+
+
+@app.post("/api/outreach/start")
+def api_outreach_start(req: OutreachStartRequest):
+    return outreach_tool.start_outreach(
+        stage=req.stage,
+        mode=req.mode,
+        limit=req.limit,
+        interval_sec=req.interval_sec,
+        company_filter=req.company,
+    )
+
+
+@app.post("/api/outreach/stop")
+def api_outreach_stop():
+    return outreach_tool.stop_outreach()
+
+
+@app.post("/api/outreach/send_one")
+def api_outreach_send_one(req: OutreachCompanyRequest):
+    return outreach_tool.prospect_outreach(action="send_one", company=req.company, stage=req.stage, mode=req.mode)
+
+
+@app.post("/api/outreach/enrich")
+def api_outreach_enrich(req: OutreachStartRequest):
+    return outreach_tool.enrich_missing_emails(limit=req.limit)
+
+
+@app.post("/api/outreach/mark_reply")
+def api_outreach_mark_reply(req: OutreachCompanyRequest):
+    return outreach_tool.mark_reply(company=req.company, reply_note=req.reply_note)
 
 
 def _startup_warmup_bg():
