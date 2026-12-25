@@ -137,6 +137,7 @@ class ChatRequest(BaseModel):
 class ConvPatchRequest(BaseModel):
     title: str | None = None
     pinned: bool | None = None
+    group: str | None = None
 
 
 class TTSRequest(BaseModel):
@@ -263,6 +264,7 @@ def _new_conv(title="New conversation"):
         "id": uuid.uuid4().hex[:10],
         "title": title,
         "pinned": False,
+        "group": "",
         "created_at": now,
         "updated_at": now,
         "messages": [],
@@ -735,6 +737,7 @@ def list_conversations(q: str = ""):
             "id": c["id"],
             "title": c.get("title", "Conversation"),
             "pinned": bool(c.get("pinned")),
+            "group": c.get("group", ""),
             "created_at": c.get("created_at", ""),
             "updated_at": c.get("updated_at", ""),
             "count": len(msgs),
@@ -780,6 +783,8 @@ def patch_conversation(cid: str, req: ConvPatchRequest):
             conv["title"] = req.title.strip()[:80]
         if req.pinned is not None:
             conv["pinned"] = bool(req.pinned)
+        if req.group is not None:
+            conv["group"] = req.group.strip()[:40]
         convs.sort(key=lambda c: c.get("updated_at", ""), reverse=True)
         convs.sort(key=lambda c: bool(c.get("pinned", False)), reverse=True)
         _save_convs(convs)

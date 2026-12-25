@@ -269,13 +269,52 @@ body[data-backdrop="royal"] .bg-veil {
   color: rgba(236, 238, 242, 0.45); padding: 6px 8px 4px; font-weight: 600;
 }
 .conv-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  padding: 6px 9px; border-radius: 9px; cursor: pointer; color: rgba(236, 238, 242, 0.66);
-  font-size: 12.5px; transition: background 0.15s ease, color 0.15s ease;
+  display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  padding: 5px 6px 5px 9px; border-radius: 9px; cursor: pointer; color: rgba(236, 238, 242, 0.70);
+  font-size: 12.5px; transition: background 0.15s ease, color 0.15s ease; position: relative;
 }
-.conv-item:hover { background: rgba(255, 255, 255, 0.05); color: var(--text); }
-.conv-item.active { background: rgba(223, 185, 110, 0.12); color: var(--text); font-weight: 600; }
-.conv-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.conv-item:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
+.conv-item.active { background: rgba(223, 185, 110, 0.13); color: var(--text); font-weight: 600; }
+.conv-item.menu-open { background: rgba(255, 255, 255, 0.09); color: var(--text); }
+.conv-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.conv-more-btn {
+  opacity: 0; flex-shrink: 0; width: 22px; height: 22px; border-radius: 6px; border: none;
+  background: transparent; color: rgba(236, 238, 242, 0.78); font-size: 14px; line-height: 1;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+  transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.conv-item:hover .conv-more-btn,
+.conv-item.active .conv-more-btn,
+.conv-item.menu-open .conv-more-btn { opacity: 1; }
+.conv-more-btn:hover { background: rgba(255, 255, 255, 0.12); color: var(--accent); }
+
+.conv-ctx-menu {
+  position: fixed; z-index: 950; min-width: 214px; padding: 6px; border-radius: 12px;
+  background: rgba(20, 22, 28, 0.96); backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px);
+  border: 1px solid rgba(255, 255, 255, 0.11); box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+  display: none; flex-direction: column; gap: 1px;
+}
+.conv-ctx-menu.show { display: flex; }
+.conv-ctx-item {
+  width: 100%; border: none; background: transparent; color: rgba(236, 238, 242, 0.92);
+  font: inherit; font-size: 12.5px; padding: 7px 10px; border-radius: 8px; cursor: pointer;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left;
+}
+.conv-ctx-item:hover { background: rgba(255, 255, 255, 0.08); }
+.conv-ctx-item.danger { color: #f87171; }
+.conv-ctx-item.danger:hover { background: rgba(248, 113, 113, 0.12); }
+.conv-ctx-kbd { font-size: 11px; color: rgba(236, 238, 242, 0.42); font-family: var(--mono); }
+.conv-ctx-sep { height: 1px; background: rgba(255, 255, 255, 0.08); margin: 4px 6px; }
+[data-theme="light"] .conv-more-btn { color: rgba(28, 24, 18, 0.72); }
+[data-theme="light"] .conv-more-btn:hover { background: rgba(20, 16, 10, 0.10); }
+[data-theme="light"] .conv-ctx-menu { background: rgba(250, 247, 241, 0.98); border-color: rgba(20, 16, 10, 0.12); box-shadow: 0 14px 36px rgba(20, 16, 10, 0.18); }
+[data-theme="light"] .conv-ctx-item { color: #1b1814; }
+[data-theme="light"] .conv-ctx-item:hover { background: rgba(20, 16, 10, 0.06); }
+[data-theme="light"] .conv-ctx-kbd { color: rgba(28, 24, 18, 0.45); }
+[data-theme="light"] .conv-ctx-sep { background: rgba(20, 16, 10, 0.08); }
+
+.subpanel { display: none; }
+.subpanel.active { display: block; }
 
 /* Center Column (Completely Transparent, Borderless Open Space) */
 .center-col {

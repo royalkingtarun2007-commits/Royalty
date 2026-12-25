@@ -85,7 +85,11 @@ async function init() {
     },
   );
 
-  if (state.conversations?.length) {
+  const urlParams = new URLSearchParams(window.location.search || '');
+  const reqCid = urlParams.get('cid');
+  if (reqCid && (state.conversations || []).some(c => c.id === reqCid)) {
+    await openConversation(reqCid);
+  } else if (state.conversations?.length) {
     await openConversation(state.conversations[0].id);
   } else {
     renderChatMessages([]);
@@ -224,14 +228,54 @@ function renderAllPanels() {
   if (currentView === 'home') renderHomeDashboard();
   if (currentView === 'history') renderHistoryView();
   if (currentView === 'memory') renderMemoryView();
-  if (currentView === 'brains') renderBrainsView();
-  if (currentView === 'evolution') renderEvolutionView();
-  if (currentView === 'outreach') renderOutreachView();
+  if (currentView === 'brains') {
+    if (activeBrainsTab === 'evolution') renderEvolutionView();
+    else renderBrainsView();
+  }
+  if (currentView === 'automations') {
+    if (activeAutoTab === 'outreach') renderOutreachView();
+    else if (activeAutoTab === 'jobs') renderJobsView();
+    else renderAttendanceView();
+  }
   if (currentView === 'settings') renderSettingsView();
 }
 
 // ---------------- Navigation & Shell ----------------
+let activeAutoTab = 'outreach';
+let activeBrainsTab = 'providers';
+
+function switchAutoTab(tab) {
+  activeAutoTab = ['outreach', 'jobs', 'attendance'].includes(tab) ? tab : 'outreach';
+  document.getElementById('autoTabOutreach')?.classList.toggle('active', activeAutoTab === 'outreach');
+  document.getElementById('autoTabJobs')?.classList.toggle('active', activeAutoTab === 'jobs');
+  document.getElementById('autoTabAttendance')?.classList.toggle('active', activeAutoTab === 'attendance');
+  document.getElementById('view-outreach')?.classList.toggle('active', activeAutoTab === 'outreach');
+  document.getElementById('view-jobs')?.classList.toggle('active', activeAutoTab === 'jobs');
+  document.getElementById('view-attendance')?.classList.toggle('active', activeAutoTab === 'attendance');
+  if (activeAutoTab === 'outreach') renderOutreachView();
+  else if (activeAutoTab === 'jobs') renderJobsView();
+  else renderAttendanceView();
+}
+
+function switchBrainsTab(tab) {
+  activeBrainsTab = tab === 'evolution' ? 'evolution' : 'providers';
+  document.getElementById('brainsTabProviders')?.classList.toggle('active', activeBrainsTab === 'providers');
+  document.getElementById('brainsTabEvolution')?.classList.toggle('active', activeBrainsTab === 'evolution');
+  document.getElementById('view-brains-providers')?.classList.toggle('active', activeBrainsTab === 'providers');
+  document.getElementById('view-evolution')?.classList.toggle('active', activeBrainsTab === 'evolution');
+  if (activeBrainsTab === 'evolution') renderEvolutionView();
+  else refreshBrains();
+}
+
 function switchView(view) {
+  closeConvMenu();
+  if (view === 'outreach' || view === 'jobs' || view === 'attendance') {
+    activeAutoTab = view;
+    view = 'automations';
+  } else if (view === 'evolution') {
+    activeBrainsTab = 'evolution';
+    view = 'brains';
+  }
   currentView = view;
   document.querySelectorAll('.nav-item[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === view));
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + view));
@@ -240,20 +284,14 @@ function switchView(view) {
   if (view === 'home') {
     refreshDashboard();
     renderHomeDashboard();
-  } else if (view === 'attendance') {
-    renderAttendanceView();
-  } else if (view === 'jobs') {
-    renderJobsView();
-  } else if (view === 'outreach') {
-    renderOutreachView();
+  } else if (view === 'automations') {
+    switchAutoTab(activeAutoTab);
   } else if (view === 'history') {
     renderHistoryView();
   } else if (view === 'memory') {
     renderMemoryView();
   } else if (view === 'brains') {
-    refreshBrains();
-  } else if (view === 'evolution') {
-    renderEvolutionView();
+    switchBrainsTab(activeBrainsTab);
   } else if (view === 'settings') {
     refreshStartupStatus();
     renderSettingsView();
@@ -357,6 +395,8 @@ function dayBucket(iso) {
   return 'Older';
 }
 
+let _openMenuConvId = null;
+
 function renderSidebarConvs() {
   const box = document.getElementById('sidebarConvs');
   const convs = state?.conversations || [];
@@ -364,23 +404,110 @@ function renderSidebarConvs() {
     box.innerHTML = '<div style="font-size:12px; color:var(--muted); padding:6px;">No saved chats yet.</div>';
     return;
   }
-  const groups = { Pinned: [], Today: [], Yesterday: [], 'Last 7 days': [], Older: [] };
+  const buckets = { Pinned: [] };
+  const dayBuckets = { Today: [], Yesterday: [], 'Last 7 days': [], Older: [] };
   for (const c of convs) {
-    if (c.pinned) groups.Pinned.push(c);
-    else groups[dayBucket(c.updated_at)].push(c);
+    const grp = (c.group || '').trim();
+    if (c.pinned) {
+      buckets.Pinned.push(c);
+    } else if (grp) {
+      (buckets[grp] = buckets[grp] || []).push(c);
+    } else {
+      dayBuckets[dayBucket(c.updated_at)].push(c);
+    }
   }
+  const sections = { ...buckets, ...dayBuckets };
   let html = '';
-  for (const [label, items] of Object.entries(groups)) {
+  for (const [label, items] of Object.entries(sections)) {
     if (!items.length) continue;
-    html += `<div class="conv-group-lbl">${label}</div>`;
-    for (const c of items.slice(0, 12)) {
-      html += `<div class="conv-item ${c.id === currentConvId ? 'active' : ''}" onclick="openConversation('${esc(c.id)}')">
+    html += `<div class="conv-group-lbl">${esc(label)}</div>`;
+    for (const c of items.slice(0, 14)) {
+      const isMenuOpen = _openMenuConvId === c.id;
+      html += `<div class="conv-item ${c.id === currentConvId ? 'active' : ''} ${isMenuOpen ? 'menu-open' : ''}" data-cid="${esc(c.id)}" onclick="openConversation('${esc(c.id)}')">
         <span class="conv-item-title">${esc(c.title)}</span>
+        <button class="conv-more-btn" title="Modify chat" aria-label="Chat options" onclick="toggleConvMenu(event, '${esc(c.id)}')">&#8943;</button>
       </div>`;
     }
   }
   box.innerHTML = html;
 }
+
+function closeConvMenu() {
+  _openMenuConvId = null;
+  const menu = document.getElementById('convCtxMenu');
+  if (menu) menu.classList.remove('show');
+  document.querySelectorAll('.conv-item.menu-open').forEach(el => el.classList.remove('menu-open'));
+}
+
+function toggleConvMenu(ev, cid) {
+  ev.stopPropagation();
+  if (_openMenuConvId === cid) {
+    closeConvMenu();
+    return;
+  }
+  const conv = (state?.conversations || []).find(c => c.id === cid);
+  if (!conv) return;
+  _openMenuConvId = cid;
+  renderSidebarConvs();
+
+  const menu = document.getElementById('convCtxMenu');
+  if (!menu) return;
+  menu.innerHTML = `
+    <button class="conv-ctx-item" onclick="closeConvMenu(); openConvNewWindow('${esc(cid)}')"><span>Open in new window</span><span class="conv-ctx-kbd">O</span></button>
+    <button class="conv-ctx-item" onclick="closeConvMenu(); pinConv('${esc(cid)}', ${!conv.pinned})"><span>${conv.pinned ? 'Unpin' : 'Pin'}</span><span class="conv-ctx-kbd">P</span></button>
+    <button class="conv-ctx-item" onclick="closeConvMenu(); renameConv('${esc(cid)}', '${esc(conv.title)}')"><span>Rename</span><span class="conv-ctx-kbd">R</span></button>
+    <button class="conv-ctx-item" onclick="closeConvMenu(); copyConvLink('${esc(cid)}')"><span>Copy link</span><span class="conv-ctx-kbd">C</span></button>
+    <div class="conv-ctx-sep"></div>
+    <button class="conv-ctx-item" onclick="closeConvMenu(); moveConvToGroup('${esc(cid)}')"><span>Move to group</span><span class="conv-ctx-kbd">&rsaquo;</span></button>
+    <button class="conv-ctx-item" onclick="closeConvMenu(); window.open('/api/conversations/${encodeURIComponent(cid)}/export?fmt=md','_blank')"><span>Export Markdown</span><span class="conv-ctx-kbd">E</span></button>
+    <div class="conv-ctx-sep"></div>
+    <button class="conv-ctx-item danger" onclick="closeConvMenu(); deleteConv('${esc(cid)}')"><span>Delete</span><span class="conv-ctx-kbd">Backspace</span></button>
+  `;
+
+  const rect = ev.currentTarget.getBoundingClientRect();
+  const left = Math.min(window.innerWidth - 228, rect.right + 8);
+  const top = Math.min(window.innerHeight - 280, Math.max(8, rect.top - 4));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  menu.classList.add('show');
+}
+
+function openConvNewWindow(cid) {
+  window.open(`${window.location.origin}/?cid=${encodeURIComponent(cid)}`, '_blank', 'width=1180,height=780');
+}
+
+async function copyConvLink(cid) {
+  const url = `${window.location.origin}/?cid=${encodeURIComponent(cid)}`;
+  try {
+    await navigator.clipboard.writeText(url);
+    const hint = document.getElementById('voiceHint');
+    if (hint) hint.textContent = 'Copied conversation link to clipboard.';
+  } catch (_) {}
+}
+
+async function moveConvToGroup(cid) {
+  const conv = (state?.conversations || []).find(c => c.id === cid);
+  const group = await showDialogModal({
+    title: 'Move chat to group',
+    message: 'Enter a group or project name (leave empty to remove from group):',
+    inputValue: conv?.group || '',
+    inputPlaceholder: 'e.g. Lead Router, Jobs, Work',
+    confirmLabel: 'Save group',
+  });
+  if (group === null || group === undefined) return;
+  await fetch(`/api/conversations/${encodeURIComponent(cid)}`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ group }),
+  });
+  state.conversations = (await (await fetch('/api/conversations')).json()).conversations;
+  renderAllPanels();
+}
+
+window.addEventListener('click', ev => {
+  if (_openMenuConvId && !ev.target.closest?.('#convCtxMenu') && !ev.target.closest?.('.conv-more-btn')) {
+    closeConvMenu();
+  }
+});
 
 async function startNewChat() {
   if (liveActive) await stopLiveConversation();
@@ -4268,9 +4395,17 @@ async function renderOutreachView() {
 
   let data = null;
   try {
-    data = await (await fetch('/api/outreach/status')).json();
+    const resp = await fetch('/api/outreach/status');
+    data = await resp.json().catch(() => null);
+    if (!resp.ok || !data || data.status !== 'ok') {
+      const msg = resp.status === 404
+        ? 'Restart ROYALTY tray service (stop_royalty.vbs -> launch_royalty.vbs) so the running server loads the Outreach API.'
+        : (data?.detail || data?.error || `HTTP ${resp.status}`);
+      body.innerHTML = `<div class="card"><div class="card-title">Outreach Backend Not Ready</div><p style="font-size:12.5px; color:var(--muted); margin-top:6px;">${esc(msg)}</p><button class="btn btn-sm" onclick="renderOutreachView()">Retry</button></div>`;
+      return;
+    }
   } catch (e) {
-    body.innerHTML = `<div class="card"><div class="card-title">Failed to load outreach pipeline</div></div>`;
+    body.innerHTML = `<div class="card"><div class="card-title">Failed to load outreach pipeline</div><p style="font-size:12px; color:var(--muted);">${esc(e.message)}</p></div>`;
     return;
   }
 
@@ -4281,9 +4416,9 @@ async function renderOutreachView() {
   const mm = String(Math.floor(nextIn / 60)).padStart(2, '0');
   const ss = String(nextIn % 60).padStart(2, '0');
 
-  if (camp.running && currentView === 'outreach') {
+  if (camp.running && currentView === 'automations' && activeAutoTab === 'outreach') {
     _outreachTimer = setTimeout(() => {
-      if (currentView === 'outreach') renderOutreachView();
+      if (currentView === 'automations' && activeAutoTab === 'outreach') renderOutreachView();
     }, 4000);
   }
 
@@ -4292,13 +4427,14 @@ async function renderOutreachView() {
     <div class="card-head">
       <div>
         <div class="card-title">Automated Client Outreach · Lead Router</div>
-        <div style="font-size:12px; color:var(--muted); margin-top:2px;">Live website stack checks + tailored templates from <span class="mono">sales/prospect-list.csv</span> with a strict <strong>2-minute (120s)</strong> gap between each compose &amp; send.</div>
+        <div style="font-size:12px; color:var(--muted); margin-top:2px;">Live website stack checks + tailored templates from <span class="mono">sales/prospect-list.csv</span> with a strict <strong>2-minute (120s)</strong> gap &amp; explicit send confirmation.</div>
       </div>
       <div style="display:flex; gap:8px; align-items:center;">
-        <span class="mono" id="outreachStatusMsg" style="font-size:11.5px; color:var(--accent);">${esc(camp.last_result || '')}</span>
+        <span class="mono" id="outreachStatusMsg" style="font-size:11.5px; color:var(--accent);">${esc(camp.last_result || data.csv_error || '')}</span>
         <button class="btn btn-sm" onclick="renderOutreachView()">Refresh</button>
       </div>
     </div>
+    ${!data.csv_exists || data.csv_error ? `<div style="padding:8px 10px; margin-bottom:10px; border-radius:8px; border:1px solid rgba(248,113,113,0.4); color:#fca5a5; font-size:12px;">CSV Warning: ${esc(data.csv_error || ('Missing ' + (data.csv_path || 'prospect-list.csv')))}</div>` : ''}
 
     <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:10px; margin:8px 0 12px;">
       <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Total Prospects</div><div class="mono" style="font-size:19px; font-weight:700;">${sm.total || 0}</div></div>
@@ -4371,28 +4507,38 @@ async function renderOutreachView() {
 async function outreachPreview(company) {
   _setOutreachStatus(`Checking ${company} live & composing...`);
   const stage = document.getElementById('outreachStageSel')?.value || 'cold';
-  const res = await (await fetch('/api/outreach/preview', {
+  const r = await fetch('/api/outreach/preview', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ company, stage }),
-  })).json();
-  if (res.status === 'ok') {
+  });
+  const res = await r.json().catch(() => ({}));
+  if (r.ok && res.status === 'ok') {
     _outreachPreviewCache = res;
   }
   await renderOutreachView();
-  _setOutreachStatus(res.status === 'ok' ? `Preview ready for ${company}` : (res.error || 'Preview error'));
+  _setOutreachStatus(res.status === 'ok' ? `Preview ready for ${company}` : (res.detail || res.error || `Preview failed (${r.status})`));
 }
 
 async function outreachStart(mode) {
   const stage = document.getElementById('outreachStageSel')?.value || 'cold';
   const limit = parseInt(document.getElementById('outreachLimitInp')?.value || '10', 10) || 10;
   const company = (document.getElementById('outreachFilterInp')?.value || '').trim();
+  if (mode === 'send') {
+    const ok = await showDialogModal({
+      title: 'Confirm Live Company Outreach',
+      message: `Send up to ${limit} real "${stage}" email(s) via Gmail directly to companies${company ? ` matching "${company}"` : ''} with a 2-minute gap between each send?`,
+      confirmLabel: 'Confirm & Send Live',
+    });
+    if (!ok) return;
+  }
   _setOutreachStatus('Starting 2-minute paced outreach...');
-  const res = await (await fetch('/api/outreach/start', {
+  const r = await fetch('/api/outreach/start', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ stage, mode, limit, interval_sec: 120, company }),
-  })).json();
+  });
+  const res = await r.json().catch(() => ({}));
   await renderOutreachView();
-  _setOutreachStatus(res.status === 'started' ? `Queued ${res.queued} ${mode}(s) · 120s gap` : (res.error || 'Start failed'));
+  _setOutreachStatus(res.status === 'started' ? `Queued ${res.queued} ${mode}(s) · 120s gap` : (res.detail || res.error || `Start failed (${r.status})`));
 }
 
 async function outreachStop() {
@@ -4403,13 +4549,22 @@ async function outreachStop() {
 
 async function outreachSendOne(company, mode) {
   const stage = document.getElementById('outreachStageSel')?.value || 'cold';
+  if (mode === 'send') {
+    const ok = await showDialogModal({
+      title: `Send email to ${company}`,
+      message: `Send a real "${stage}" email via Gmail directly to ${company} right now?`,
+      confirmLabel: 'Send Live Email',
+    });
+    if (!ok) return;
+  }
   _setOutreachStatus(`${mode === 'draft' ? 'Staging draft' : 'Sending'} for ${company}...`);
-  const res = await (await fetch('/api/outreach/send_one', {
+  const r = await fetch('/api/outreach/send_one', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ company, stage, mode }),
-  })).json();
+  });
+  const res = await r.json().catch(() => ({}));
   await renderOutreachView();
-  _setOutreachStatus(res.status === 'sent' || res.status === 'draft_saved' ? `${res.status}: ${company}` : (res.error || 'Failed'));
+  _setOutreachStatus(res.status === 'sent' || res.status === 'draft_saved' ? `${res.status}: ${company}` : (res.detail || res.error || `Failed (${r.status})`));
 }
 
 async function outreachEnrich() {
@@ -4443,7 +4598,7 @@ chatInp.addEventListener('paste', e => {
   }
 });
 window.addEventListener('paste', e => {
-  if (currentView !== 'attendance') return;
+  if (!(currentView === 'attendance' || (currentView === 'automations' && activeAutoTab === 'attendance'))) return;
   const items = e.clipboardData?.items || [];
   for (const it of items) {
     if (it.type && it.type.startsWith('image/')) {
@@ -4474,6 +4629,10 @@ window.addEventListener('keydown', e => {
     e.preventDefault();
     openSearchModal();
   } else if (e.key === 'Escape') {
+    if (_openMenuConvId) {
+      closeConvMenu();
+      return;
+    }
     if (document.getElementById('dialogModal')?.classList.contains('show')) {
       closeDialogModal(null);
       return;

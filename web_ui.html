@@ -49,17 +49,9 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
           <span class="nav-label">Home</span>
         </button>
-        <button class="nav-item" data-view="attendance" onclick="switchView('attendance')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-          <span class="nav-label">Attendance</span>
-        </button>
-        <button class="nav-item" data-view="jobs" onclick="switchView('jobs')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/></svg>
-          <span class="nav-label">Jobs &amp; Apply</span>
-        </button>
-        <button class="nav-item" data-view="outreach" onclick="switchView('outreach')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>
-          <span class="nav-label">Outreach</span>
+        <button class="nav-item" data-view="automations" onclick="switchView('automations')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          <span class="nav-label">Automations</span>
         </button>
         <button class="nav-item" data-view="history" onclick="switchView('history')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
@@ -72,10 +64,6 @@
         <button class="nav-item" data-view="brains" onclick="switchView('brains')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
           <span class="nav-label">Brains</span>
-        </button>
-        <button class="nav-item" data-view="evolution" onclick="switchView('evolution')">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-          <span class="nav-label">Evolution</span>
         </button>
         <button class="nav-item" data-view="settings" onclick="switchView('settings')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -213,19 +201,18 @@
           </div>
         </section>
 
-        <!-- VIEW 2B: DAILY ATTENDANCE -->
-        <section class="view" id="view-attendance" aria-label="Daily Attendance">
-          <div class="view-scroll" style="max-width:1020px; width:100%; margin:0 auto;" id="attendanceBody"></div>
-        </section>
-
-        <!-- VIEW 2C: JOB HUNTER & AUTO-APPLY -->
-        <section class="view" id="view-jobs" aria-label="Job Hunter & Auto-Apply">
-          <div class="view-scroll" style="max-width:1040px; width:100%; margin:0 auto;" id="jobsBody"></div>
-        </section>
-
-        <!-- VIEW 2D: LEAD ROUTER OUTREACH -->
-        <section class="view" id="view-outreach" aria-label="Client Outreach">
-          <div class="view-scroll" style="max-width:1060px; width:100%; margin:0 auto;" id="outreachBody"></div>
+        <!-- VIEW 2B: AUTOMATIONS HUB (Outreach | Jobs & Apply | Attendance) -->
+        <section class="view" id="view-automations" aria-label="Automations">
+          <div class="view-scroll" style="max-width:1060px; width:100%; margin:0 auto;">
+            <div class="subtabs" id="autoSubtabs">
+              <button class="subtab active" id="autoTabOutreach" onclick="switchAutoTab('outreach')">Client Outreach</button>
+              <button class="subtab" id="autoTabJobs" onclick="switchAutoTab('jobs')">Jobs &amp; Apply</button>
+              <button class="subtab" id="autoTabAttendance" onclick="switchAutoTab('attendance')">Daily Attendance</button>
+            </div>
+            <div id="view-outreach" class="subpanel active"><div id="outreachBody"></div></div>
+            <div id="view-jobs" class="subpanel"><div id="jobsBody"></div></div>
+            <div id="view-attendance" class="subpanel"><div id="attendanceBody"></div></div>
+          </div>
         </section>
 
         <!-- VIEW 3: HISTORY -->
@@ -253,14 +240,16 @@
           </div>
         </section>
 
-        <!-- VIEW 5: BRAINS -->
-        <section class="view" id="view-brains" aria-label="AI Brains">
-          <div class="view-scroll" style="max-width:980px; width:100%; margin:0 auto;" id="brainsBody"></div>
-        </section>
-
-        <!-- VIEW 5B: SELF-EVOLUTION -->
-        <section class="view" id="view-evolution" aria-label="Self-Evolution">
-          <div class="view-scroll" style="max-width:1040px; width:100%; margin:0 auto;" id="evolutionBody"></div>
+        <!-- VIEW 5: BRAINS & SELF-EVOLUTION -->
+        <section class="view" id="view-brains" aria-label="AI Brains & Self-Evolution">
+          <div class="view-scroll" style="max-width:1040px; width:100%; margin:0 auto;">
+            <div class="subtabs" id="brainsSubtabs">
+              <button class="subtab active" id="brainsTabProviders" onclick="switchBrainsTab('providers')">AI Providers</button>
+              <button class="subtab" id="brainsTabEvolution" onclick="switchBrainsTab('evolution')">Self-Evolution</button>
+            </div>
+            <div id="view-brains-providers" class="subpanel active"><div id="brainsBody"></div></div>
+            <div id="view-evolution" class="subpanel"><div id="evolutionBody"></div></div>
+          </div>
         </section>
 
         <!-- VIEW 6: SETTINGS -->
@@ -310,6 +299,9 @@
       </div>
     </div>
   </div>
+
+  <!-- Sidebar Conversation Three-Dots Context Menu -->
+  <div class="conv-ctx-menu" id="convCtxMenu" role="menu" aria-label="Conversation options"></div>
 
   <script src="/static/splash3d.js?v=20261225b"></script>
   <script src="/static/graphics.js?v=20261225b"></script>

@@ -108,9 +108,14 @@ def _extract_email(val: str) -> str:
     return m.group(0) if m else ""
 
 
+_LAST_CSV_ERROR = ""
+
+
 def load_prospects() -> tuple[list[dict], list[str]]:
     """Read prospect-list.csv with normalized helper fields."""
+    global _LAST_CSV_ERROR
     if not os.path.isfile(PROSPECT_CSV):
+        _LAST_CSV_ERROR = f"CSV not found at {PROSPECT_CSV}"
         return [], list(_DEFAULT_FIELDS)
     try:
         with _CSV_LOCK:
@@ -118,7 +123,9 @@ def load_prospects() -> tuple[list[dict], list[str]]:
                 reader = csv.DictReader(f)
                 fieldnames = list(reader.fieldnames or _DEFAULT_FIELDS)
                 raw_rows = list(reader)
-    except OSError:
+        _LAST_CSV_ERROR = ""
+    except OSError as exc:
+        _LAST_CSV_ERROR = str(exc)
         return [], list(_DEFAULT_FIELDS)
 
     today = datetime.date.today()
@@ -720,6 +727,7 @@ def get_outreach_status() -> dict:
         "status": "ok",
         "csv_path": PROSPECT_CSV,
         "csv_exists": os.path.isfile(PROSPECT_CSV),
+        "csv_error": _LAST_CSV_ERROR,
         "summary": {
             "total": len(rows),
             "with_email": len(with_email),
