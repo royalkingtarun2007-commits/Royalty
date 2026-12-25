@@ -109,6 +109,8 @@ DEFAULT_SETTINGS = {
     "preferred_fast_brain": "",
     "self_learning_enabled": True,
     "auto_code_evolution": True,
+    "daily_auto_discover": True,
+    "inbox_safe_outreach": False,
     "low_motion": False,
     "recording_mode": False,
     "terminal_ticker": False,
@@ -1931,6 +1933,10 @@ def api_proactive(startup: int = 0):
                 _seen_alerts.add(key)
                 alerts.append({"kind": "market", "text": f"{sym} hit ₹{last:,.0f} (above your ₹{float(w['target_above']):,.0f} level)."})
 
+    # 3B. Daily 10-lead autonomous web scout (discovery only — never sends mails automatically)
+    if not cfg.get("demo_mode") and cfg.get("daily_auto_discover", True):
+        outreach_tool.auto_discover_daily_if_needed(target_count=10)
+
     # 3. Unread Gmail check (throttled to startup or every 10 minutes, only if read scope exists)
     now_ts = time.time()
     if (startup or now_ts - _last_mail_check_ts >= 600) and os.path.exists(gmail_tool.TOKEN_FILE):
@@ -2423,6 +2429,13 @@ class OutreachStartRequest(BaseModel):
     limit: int = 10
     interval_sec: int = 120
     company: str = ""
+    inbox_safe: bool = False
+
+
+class OutreachDiscoverRequest(BaseModel):
+    target_count: int = 10
+    niches: str = ""
+    custom_query: str = ""
 
 
 class OutreachCompanyRequest(BaseModel):
@@ -2430,6 +2443,7 @@ class OutreachCompanyRequest(BaseModel):
     stage: str = "cold"
     mode: str = "send"
     reply_note: str = "Replied"
+    inbox_safe: bool = False
 
 
 @app.get("/api/outreach/status")
@@ -2437,9 +2451,18 @@ def api_outreach_status():
     return outreach_tool.get_outreach_status()
 
 
+@app.post("/api/outreach/discover")
+def api_outreach_discover(req: OutreachDiscoverRequest):
+    return outreach_tool.discover_daily_leads(
+        target_count=req.target_count,
+        niches=req.niches,
+        custom_query=req.custom_query,
+    )
+
+
 @app.post("/api/outreach/preview")
 def api_outreach_preview(req: OutreachCompanyRequest):
-    return outreach_tool.prospect_outreach(action="preview", company=req.company, stage=req.stage)
+    return outreach_tool.prospect_outreach(action="preview", company=req.company, stage=req.stage, inbox_safe=req.inbox_safe)
 
 
 @app.post("/api/outreach/start")
@@ -2450,6 +2473,7 @@ def api_outreach_start(req: OutreachStartRequest):
         limit=req.limit,
         interval_sec=req.interval_sec,
         company_filter=req.company,
+        inbox_safe=req.inbox_safe,
     )
 
 
@@ -2460,7 +2484,7 @@ def api_outreach_stop():
 
 @app.post("/api/outreach/send_one")
 def api_outreach_send_one(req: OutreachCompanyRequest):
-    return outreach_tool.prospect_outreach(action="send_one", company=req.company, stage=req.stage, mode=req.mode)
+    return outreach_tool.prospect_outreach(action="send_one", company=req.company, stage=req.stage, mode=req.mode, inbox_safe=req.inbox_safe)
 
 
 @app.post("/api/outreach/enrich")

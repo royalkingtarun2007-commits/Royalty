@@ -694,30 +694,39 @@ def _clipboard_set_image(pil_img) -> bool:
 
 
 def _clipboard_inspect() -> dict:
-    """Inspect current Windows clipboard for an image (CF_DIB / image file) or Unicode text."""
+    """Inspect current Windows clipboard for an image (CF_DIB / CF_HDROP image file) or Unicode text."""
     try:
-        from PIL import Image, ImageGrab
-
-        clip_obj = ImageGrab.grabclipboard()
-        if isinstance(clip_obj, Image.Image):
-            return {"kind": "image", "image": clip_obj, "size": list(clip_obj.size)}
-        if isinstance(clip_obj, list):
-            for p in clip_obj:
-                if isinstance(p, str) and os.path.isfile(p) and os.path.splitext(p)[1].lower() in (
-                    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
-                ):
-                    with Image.open(p) as im:
-                        copied = im.copy()
-                    return {"kind": "image", "image": copied, "size": list(copied.size), "file_path": p}
-    except Exception:
-        pass
-
-    try:
+        import io
+        import struct
         import win32clipboard
         import win32con
+        from PIL import Image
 
         win32clipboard.OpenClipboard()
         try:
+            if win32clipboard.IsClipboardFormatAvailable(win32con.CF_DIB):
+                dib = win32clipboard.GetClipboardData(win32con.CF_DIB)
+                if isinstance(dib, (bytes, bytearray)) and len(dib) >= 40:
+                    hdr_sz = struct.unpack("<I", dib[:4])[0]
+                    bpp = struct.unpack("<H", dib[14:16])[0]
+                    comp = struct.unpack("<I", dib[16:20])[0]
+                    clr_used = struct.unpack("<I", dib[32:36])[0]
+                    pal = (clr_used * 4) if clr_used else (
+                        (1 << bpp) * 4 if bpp <= 8 else (12 if comp == 3 and hdr_sz == 40 else 0)
+                    )
+                    bmp = b"BM" + struct.pack("<IHHI", 14 + len(dib), 0, 0, 14 + hdr_sz + pal) + dib
+                    with Image.open(io.BytesIO(bmp)) as im:
+                        copied = im.copy()
+                    return {"kind": "image", "image": copied, "size": list(copied.size)}
+            if win32clipboard.IsClipboardFormatAvailable(win32con.CF_HDROP):
+                files = win32clipboard.GetClipboardData(win32con.CF_HDROP) or ()
+                for p in files:
+                    if isinstance(p, str) and os.path.isfile(p) and os.path.splitext(p)[1].lower() in (
+                        ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
+                    ):
+                        with Image.open(p) as im:
+                            copied = im.copy()
+                        return {"kind": "image", "image": copied, "size": list(copied.size), "file_path": p}
             if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
                 txt = (win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT) or "").strip()
                 if txt:

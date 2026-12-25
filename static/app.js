@@ -4439,8 +4439,8 @@ async function renderOutreachView() {
     <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:10px; margin:8px 0 12px;">
       <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Total Prospects</div><div class="mono" style="font-size:19px; font-weight:700;">${sm.total || 0}</div></div>
       <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Ready Emails</div><div class="mono" style="font-size:19px; font-weight:700; color:var(--accent);">${sm.unsent_with_email || 0} / ${sm.with_email || 0}</div></div>
-      <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">LinkedIn-Only</div><div class="mono" style="font-size:19px; font-weight:700;">${sm.linkedin_only || 0}</div></div>
-      <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Sent</div><div class="mono" style="font-size:19px; font-weight:700; color:var(--ok, #4ade80);">${sm.sent_total || 0}</div></div>
+      <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Today Discovered</div><div class="mono" style="font-size:19px; font-weight:700;">${sm.daily_discovered_today || 0} / 10</div></div>
+      <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Sent Today / Total</div><div class="mono" style="font-size:19px; font-weight:700; color:var(--ok, #4ade80);">${sm.daily_sends_today || 0}/${sm.daily_cap || 20} · ${sm.sent_total || 0}</div></div>
       <div style="padding:9px 12px; border:1px solid var(--border); border-radius:10px;"><div style="font-size:11px; color:var(--muted);">Follow-Up Due</div><div class="mono" style="font-size:19px; font-weight:700;">${sm.due_followups || 0}</div></div>
     </div>
 
@@ -4451,13 +4451,17 @@ async function renderOutreachView() {
         <option value="due">Due Follow-Ups Only</option>
         <option value="breakup">Final Touch #3</option>
       </select>
-      <input id="outreachLimitInp" type="number" min="1" max="45" value="10" style="width:82px;" title="Max prospects this run" />
-      <input id="outreachFilterInp" placeholder="Filter company (optional)" style="width:180px;" />
+      <input id="outreachLimitInp" type="number" min="1" max="45" value="10" style="width:74px;" title="Max prospects this run" />
+      <input id="outreachFilterInp" placeholder="Filter company (optional)" style="width:165px;" />
+      <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--muted); cursor:pointer;" title="Send 1 link max in Cold #1 so emails stay out of Promotions/Spam">
+        <input type="checkbox" id="outreachInboxSafeChk" ${state?.settings?.inbox_safe_outreach ? 'checked' : ''} onchange="updateSettings({inbox_safe_outreach:this.checked})" /> Primary-Safe (1-link)
+      </label>
       ${camp.running
         ? `<span class="pill ok mono">Running · ${camp.processed_count}/${camp.target_count} · ${nextIn ? `Next in ${mm}:${ss}` : `Working ${esc(camp.current_company || '')}`}</span>
            <button class="btn btn-sm" onclick="outreachStop()">Pause / Stop</button>`
-        : `<button class="btn btn-sm btn-primary" onclick="outreachStart('send')">Start Auto-Send (2m gap)</button>
-           <button class="btn btn-sm" onclick="outreachStart('draft')">Stage Drafts (2m gap)</button>`}
+        : `<button class="btn btn-sm btn-primary" onclick="outreachStart('send')">Start Auto-Send (2m+ gap)</button>
+           <button class="btn btn-sm" onclick="outreachStart('draft')">Stage Drafts (2m+ gap)</button>`}
+      <button class="btn btn-sm" onclick="outreachDiscover()">Discover 10 Daily Leads</button>
       <button class="btn btn-sm" onclick="outreachEnrich()">Find Missing Emails</button>
     </div>
   </div>
@@ -4465,7 +4469,7 @@ async function renderOutreachView() {
   ${_outreachPreviewCache ? `<div class="card" style="margin-bottom:14px; border-color:var(--accent);">
     <div class="card-head">
       <div>
-        <div class="card-title">Live Email Preview · ${esc(_outreachPreviewCache.company)} (${esc(_outreachPreviewCache.stage)})</div>
+        <div class="card-title">Live Email Preview · ${esc(_outreachPreviewCache.company)} (${esc(_outreachPreviewCache.stage)}) ${_outreachPreviewCache.deliverability ? `<span class="pill ${_outreachPreviewCache.deliverability.score >= 85 ? 'ok' : ''}" style="margin-left:6px;">Inbox Score ${_outreachPreviewCache.deliverability.score}/100 · ${esc(_outreachPreviewCache.deliverability.verdict)}</span>` : ''}</div>
         <div class="mono" style="font-size:11.5px; color:var(--muted); margin-top:2px;">To: ${esc(_outreachPreviewCache.to || 'No email yet')} · Live scan: ${_outreachPreviewCache.live_signals?.live_checked ? 'Verified live' : 'CSV fallback'} (${esc(_outreachPreviewCache.live_signals?.form_type || '')} on ${esc(_outreachPreviewCache.live_signals?.contact_path || '')})</div>
       </div>
       <div style="display:flex; gap:6px;">
@@ -4507,9 +4511,10 @@ async function renderOutreachView() {
 async function outreachPreview(company) {
   _setOutreachStatus(`Checking ${company} live & composing...`);
   const stage = document.getElementById('outreachStageSel')?.value || 'cold';
+  const inbox_safe = !!document.getElementById('outreachInboxSafeChk')?.checked;
   const r = await fetch('/api/outreach/preview', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ company, stage }),
+    body: JSON.stringify({ company, stage, inbox_safe }),
   });
   const res = await r.json().catch(() => ({}));
   if (r.ok && res.status === 'ok') {
@@ -4519,14 +4524,26 @@ async function outreachPreview(company) {
   _setOutreachStatus(res.status === 'ok' ? `Preview ready for ${company}` : (res.detail || res.error || `Preview failed (${r.status})`));
 }
 
+async function outreachDiscover() {
+  _setOutreachStatus('Searching the web & verifying 10 real in-need agencies...');
+  const r = await fetch('/api/outreach/discover', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target_count: 10 }),
+  });
+  const res = await r.json().catch(() => ({}));
+  await renderOutreachView();
+  _setOutreachStatus(res.status === 'ok' ? `Verified & added ${res.added} real company lead(s)` : (res.detail || res.error || 'Discovery failed'));
+}
+
 async function outreachStart(mode) {
   const stage = document.getElementById('outreachStageSel')?.value || 'cold';
   const limit = parseInt(document.getElementById('outreachLimitInp')?.value || '10', 10) || 10;
   const company = (document.getElementById('outreachFilterInp')?.value || '').trim();
+  const inbox_safe = !!document.getElementById('outreachInboxSafeChk')?.checked;
   if (mode === 'send') {
     const ok = await showDialogModal({
       title: 'Confirm Live Company Outreach',
-      message: `Send up to ${limit} real "${stage}" email(s) via Gmail directly to companies${company ? ` matching "${company}"` : ''} with a 2-minute gap between each send?`,
+      message: `Send up to ${limit} real "${stage}" email(s) via Gmail directly to companies${company ? ` matching "${company}"` : ''} (max once per firm, MX checked, 2+ min jittered gap)?`,
       confirmLabel: 'Confirm & Send Live',
     });
     if (!ok) return;
@@ -4534,11 +4551,11 @@ async function outreachStart(mode) {
   _setOutreachStatus('Starting 2-minute paced outreach...');
   const r = await fetch('/api/outreach/start', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ stage, mode, limit, interval_sec: 120, company }),
+    body: JSON.stringify({ stage, mode, limit, interval_sec: 120, company, inbox_safe }),
   });
   const res = await r.json().catch(() => ({}));
   await renderOutreachView();
-  _setOutreachStatus(res.status === 'started' ? `Queued ${res.queued} ${mode}(s) · 120s gap` : (res.detail || res.error || `Start failed (${r.status})`));
+  _setOutreachStatus(res.status === 'started' ? `Queued ${res.queued} ${mode}(s) · 120s+ gap` : (res.detail || res.error || `Start failed (${r.status})`));
 }
 
 async function outreachStop() {
@@ -4549,6 +4566,7 @@ async function outreachStop() {
 
 async function outreachSendOne(company, mode) {
   const stage = document.getElementById('outreachStageSel')?.value || 'cold';
+  const inbox_safe = !!document.getElementById('outreachInboxSafeChk')?.checked;
   if (mode === 'send') {
     const ok = await showDialogModal({
       title: `Send email to ${company}`,
@@ -4560,7 +4578,7 @@ async function outreachSendOne(company, mode) {
   _setOutreachStatus(`${mode === 'draft' ? 'Staging draft' : 'Sending'} for ${company}...`);
   const r = await fetch('/api/outreach/send_one', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ company, stage, mode }),
+    body: JSON.stringify({ company, stage, mode, inbox_safe }),
   });
   const res = await r.json().catch(() => ({}));
   await renderOutreachView();
