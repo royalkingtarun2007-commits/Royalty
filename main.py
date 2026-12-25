@@ -93,7 +93,7 @@ def _build_system():
 
 
 def _compact_tool_specs(specs):
-    """Build concise tool definitions so fast Live calls stay well under free-tier Groq TPM caps."""
+    """Build concise tool definitions so fast Live calls keep clear descriptions under Groq TPM caps."""
     out = []
     for t in specs:
         fn = (t.get("function") or {})
@@ -102,12 +102,13 @@ def _compact_tool_specs(specs):
         for pk, pv in (params.get("properties") or {}).items():
             pv2 = dict(pv)
             pv2.pop("description", None)
+            pv2.pop("enum", None)
             props[pk] = pv2
         if props:
             params["properties"] = props
         desc = (fn.get("description") or "").strip()
-        if len(desc) > 12:
-            desc = desc[:12].rstrip()
+        if len(desc) > 36:
+            desc = desc[:33].rstrip() + "..."
         out.append({
             "type": "function",
             "function": {"name": fn.get("name"), "description": desc, "parameters": params},

@@ -990,6 +990,27 @@ def _try_fast_command(raw_text: str, cfg: dict):
             msg = f"{res.get('market', sym.upper())} is trading around {px} INR ({chg}% 24h)."
             return "get_price", "get_price", {"symbol": sym}, res, msg
 
+    if low in ("stop outreach", "pause outreach", "stop sending outreach", "stop emails", "pause emails"):
+        res = outreach_tool.stop_outreach()
+        return "stop_outreach", "prospect_outreach", {"action": "stop"}, res, "Outreach campaign paused."
+
+    if low in ("outreach status", "check outreach", "prospect status"):
+        res = outreach_tool.prospect_outreach(action="status")
+        sm = res.get("summary") or {}
+        return (
+            "outreach_status", "prospect_outreach", {"action": "status"}, res,
+            f"Outreach: {sm.get('sent_total', 0)} sent, {sm.get('unsent_with_email', 0)} ready with email, {sm.get('due_followups', 0)} follow-ups due.",
+        )
+
+    if low in ("start outreach", "start sending outreach", "send cold emails", "start cold emails", "send batch emails"):
+        res = outreach_tool.start_outreach(stage="cold", mode="send", limit=15, interval_sec=120)
+        if res.get("status") == "started":
+            return (
+                "start_outreach", "prospect_outreach", {"action": "start", "stage": "cold", "limit": 15, "interval_sec": 120}, res,
+                f"Started sending {res.get('queued')} cold emails with a strict 2-minute gap, starting with {res.get('first_prospect')}.",
+            )
+        return None
+
     m_show = re.match(r"^(?:show me where|highlight|point to|locate on screen)\s+(?:the\s+)?(.+?)(?:\s+button|\s+icon|\s+field)?$", low)
     if m_show and cfg.get("desktop_control_enabled", True):
         tgt = m_show.group(1).strip()

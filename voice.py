@@ -148,7 +148,7 @@ _HALLUCINATION_PHRASES = {
 }
 
 
-def _transcribe_cloud_bytes(wav_bytes, prompt=None):
+def _transcribe_cloud_bytes(wav_bytes, prompt=None, wake_mode=False):
     key = os.environ.get("GROQ_API_KEY", "").strip()
     if not key:
         raise RuntimeError("GROQ_API_KEY not set")
@@ -179,13 +179,14 @@ def _transcribe_cloud_bytes(wav_bytes, prompt=None):
     if segs:
         avg_no_speech = sum(float(s.get("no_speech_prob", 0.0) or 0.0) for s in segs) / len(segs)
         avg_logprob = sum(float(s.get("avg_logprob", 0.0) or 0.0) for s in segs) / len(segs)
-        if (avg_no_speech >= 0.48 and avg_logprob < -0.55) or avg_no_speech >= 0.80:
+        ns_cap = 0.86 if wake_mode else 0.48
+        if (avg_no_speech >= ns_cap and avg_logprob < -0.55) or avg_no_speech >= 0.88:
             return "", secs
-        if text.lower().strip(" .,!?") in _HALLUCINATION_PHRASES and (avg_no_speech >= 0.28 or avg_logprob < -0.65):
+        if not wake_mode and text.lower().strip(" .,!?") in _HALLUCINATION_PHRASES and (avg_no_speech >= 0.28 or avg_logprob < -0.65):
             return "", secs
     if not re.search(r"[a-zA-Z0-9]", text):
         return "", secs
-    if text.lower().strip(" .,!?") in _HALLUCINATION_PHRASES and float(payload.get("duration") or 0) <= 1.8:
+    if not wake_mode and text.lower().strip(" .,!?") in _HALLUCINATION_PHRASES and float(payload.get("duration") or 0) <= 1.8:
         return "", secs
     return text, secs
 
@@ -265,7 +266,8 @@ def active_rms_and_normalize_bytes(wav_bytes, trim_silence=True):
 
     # Gently boost quiet spoken speech without amplifying sub-threshold ambient noise
     abs_peak = float(np.max(np.abs(out_pcm)))
-    if peak_rms >= MIN_RMS and 0 < abs_peak < 14000.0:
+    boost_floor = MIN_RMS if trim_silence else 42.0
+    if peak_rms >= boost_floor and 0 < abs_peak < 14000.0:
         gain = min(8.0, 14000.0 / abs_peak)
         out_pcm = np.clip(out_pcm * gain, -32767.0, 32767.0)
 
@@ -315,12 +317,12 @@ def _transcribe_gemini_bytes(wav_bytes, prompt=None):
     return "", round(time.time() - t0, 2)
 
 
-def transcribe_bytes(wav_bytes, prompt=None):
+def transcribe_bytes(wav_bytes, prompt=None, wake_mode=False):
     """Transcribe in-memory WAV bytes using Groq Whisper -> Gemini Flash -> offline fallback."""
     errors = []
     if os.environ.get("GROQ_API_KEY", "").strip():
         try:
-            text, secs = _transcribe_cloud_bytes(wav_bytes, prompt=prompt)
+            text, secs = _transcribe_cloud_bytes(wav_bytes, prompt=prompt, wake_mode=wake_mode)
             if text:
                 return text, "groq-whisper", secs
             errors.append("groq-whisper: empty transcript")

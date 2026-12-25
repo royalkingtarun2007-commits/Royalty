@@ -360,10 +360,12 @@ def _launch_wake_hud() -> dict:
             creationflags=flags,
         )
         raw = (proc.stdout or "").strip().splitlines()
+        if proc.stderr and proc.stderr.strip():
+            print(f"[ROYALTY HUD stderr] {proc.stderr.strip()[:280]}", flush=True)
         if raw:
             return json.loads(raw[-1])
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[ROYALTY HUD error] {exc}", flush=True)
     return {"awoken": False, "command": ""}
 
 

@@ -20,23 +20,30 @@ import time
 import tkinter as tk
 import wave
 
-WAKE_PROMPT = "Arise. Hey Arise. Arise, open VS Code. Arise, check my mail."
-_ARISE_TOKEN = r"(?:a\s+r[iy][sz]e|a\s+rice|a\s+rys[e]?|arr?ise|arice|aryse|arais|urise|erise)"
+WAKE_PROMPT = "Arise. Hey Arise. Arise, open VS Code. Arise, check my mail. All rise."
+_ARISE_TOKEN = r"(?:(?:all|a|i)\s+r[iy][sz]e|are\s+eyes|arr?ise|arice|aryse|arize|arais|urise|erise|orise|arrive[sd]?|rize)"
 
 _WAKE_RE = re.compile(
     rf"^\s*(?:(?:hey|ok|okay|yo|hello|royalty)\s+)*{_ARISE_TOKEN}\b[\s,.:;!\-]*(.*)$",
     re.IGNORECASE | re.DOTALL,
 )
+_STANDALONE_RISE_RE = re.compile(
+    r"^\s*(?:(?:hey|ok|okay|yo|hello|royalty)\s+)*rise(?:[.,!?\s]+(?!and\b)(.*)|$)",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def parse_wake_phrase(text: str) -> tuple[bool, str]:
-    """Check whether transcript contains wake word 'Arise' (including close ASR split forms) and return (awoken, command)."""
+    """Check whether transcript contains wake word 'Arise' (including close ASR variants) and return (awoken, command)."""
     cleaned = (text or "").strip()
     if not cleaned:
         return False, ""
     m = _WAKE_RE.match(cleaned)
     if m:
         return True, (m.group(1) or "").strip()
+    m_rise = _STANDALONE_RISE_RE.match(cleaned)
+    if m_rise:
+        return True, (m_rise.group(1) or "").strip()
     m2 = re.search(rf"\b{_ARISE_TOKEN}\b[\s,.:;!\-]*(.*)$", cleaned, re.IGNORECASE)
     if m2 and len(cleaned[: m2.start()].split()) <= 3:
         return True, (m2.group(1) or "").strip()
@@ -429,11 +436,11 @@ class WakeHUD:
             speech_hits = 0
             quiet_chunks = 0
             hp_state = [0.0, 0.0]
-            noise_floor = 75.0
+            noise_floor = 65.0
             cal_samples = 0
             max_chunks = int(7.5 * 1000 / chunk_ms)
             wait_chunks = int(5.5 * 1000 / chunk_ms)
-            end_quiet_chunks = 10
+            end_quiet_chunks = 9
 
             try:
                 with sd.InputStream(
@@ -446,33 +453,36 @@ class WakeHUD:
                         arr = data.reshape(-1).copy()
                         hp = _highpass_i16_chunk(arr, hp_state, sample_rate=sample_rate)
                         rms = float(np.sqrt(np.mean(hp ** 2)))
-                        self.events.put(("level", min(1.0, max(0.0, (rms - noise_floor * 0.7) / 1400.0))))
+                        self.events.put(("level", min(1.0, max(0.0, (rms - noise_floor * 0.65) / 1100.0))))
 
-                        if cal_samples < 4:
+                        # Brief baseline calibration clamped low so immediate speech/chime never locks out VAD
+                        if cal_samples < 2:
                             cal_samples += 1
-                            noise_floor = max(45.0, min(420.0, rms if cal_samples == 1 else (noise_floor * 0.65 + rms * 0.35)))
+                            noise_floor = max(30.0, min(160.0, rms if cal_samples == 1 else (noise_floor * 0.65 + rms * 0.35)))
                             pre_chunks.append(arr)
-                            if len(pre_chunks) > 4:
+                            if len(pre_chunks) > 6:
                                 pre_chunks.pop(0)
                             continue
 
-                        speech_thresh = max(85.0, min(900.0, noise_floor * 2.2))
-                        hold_thresh = speech_thresh * 0.70
+                        speech_thresh = max(58.0, min(320.0, noise_floor * 1.9))
+                        hold_thresh = speech_thresh * 0.65
 
                         if not started:
                             pre_chunks.append(arr)
-                            if len(pre_chunks) > 4:
+                            if len(pre_chunks) > 6:
                                 pre_chunks.pop(0)
-                            if rms >= speech_thresh:
+                            if rms >= speech_thresh * 1.35:
+                                speech_hits += 2
+                            elif rms >= speech_thresh:
                                 speech_hits += 1
-                                if speech_hits >= 2:
-                                    started = True
-                                    quiet_chunks = 0
-                                    chunks = list(pre_chunks)
-                                    pre_chunks.clear()
                             else:
                                 speech_hits = 0
-                                noise_floor = max(45.0, min(420.0, noise_floor * 0.92 + rms * 0.08))
+                                noise_floor = max(30.0, min(160.0, noise_floor * 0.90 + rms * 0.10))
+                            if speech_hits >= 2:
+                                started = True
+                                quiet_chunks = 0
+                                chunks = list(pre_chunks)
+                                pre_chunks.clear()
                             if not started and idx >= wait_chunks:
                                 break
                         else:
@@ -499,14 +509,15 @@ class WakeHUD:
                 wf.setframerate(sample_rate)
                 wf.writeframes(pcm.tobytes())
 
-            norm_wav, secs, peak_rms = voice.active_rms_and_normalize_bytes(raw_buf.getvalue(), trim_silence=True)
-            if secs < 0.22 or peak_rms < max(70.0, float(getattr(voice, "MIN_RMS", 85.0)) * 0.8):
+            norm_wav, secs, peak_rms = voice.active_rms_and_normalize_bytes(raw_buf.getvalue(), trim_silence=False)
+            if secs < 0.14 or peak_rms < 42.0:
                 continue
 
             self.events.put(("status", "Recognizing 'Arise'..."))
             try:
-                text, _backend, _secs = voice.transcribe_bytes(norm_wav, prompt=WAKE_PROMPT)
-            except Exception:
+                text, _backend, _secs = voice.transcribe_bytes(norm_wav, prompt=WAKE_PROMPT, wake_mode=True)
+            except Exception as exc:
+                self.events.put(("retry", f"Speech retry ({str(exc)[:28]})..."))
                 text = ""
 
             text = (text or "").strip()

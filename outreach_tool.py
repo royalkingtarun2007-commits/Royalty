@@ -463,10 +463,18 @@ def compose_outreach_email(row: dict, stage: str = "auto", inspect_live: bool = 
     }
 
 
+_IGNORE_COMPANY_FILTERS = {
+    "all", "all prospects", "prospect-list.csv", "prospects", "batch 1", "batch-1",
+    "everyone", "any", "none", "*", "csv", "all agencies",
+}
+
+
 def _select_candidates(stage: str = "cold", company_filter: str = "", limit: int = 10) -> list[dict]:
     rows, _ = load_prospects()
     st = (stage or "cold").strip().lower()
     filt = (company_filter or "").strip().lower()
+    if filt in _IGNORE_COMPANY_FILTERS:
+        filt = ""
     selected = []
     for r in rows:
         if not r["_has_email"] or r.get("reply"):
@@ -779,8 +787,14 @@ def prospect_outreach(
             "count": len(cands),
             "previews": [compose_outreach_email(r, stage=stage, inspect_live=True) for r in cands],
         }
-    if act == "start":
+    if act in ("start", "run", "auto", "send_all", "send_batch"):
         return start_outreach(stage=stage, mode=mode, limit=limit, interval_sec=interval_sec, company_filter=company)
+    if act == "send":
+        clean_comp = (company or "").strip().lower()
+        if clean_comp and clean_comp not in _IGNORE_COMPANY_FILTERS:
+            act = "send_one"
+        else:
+            return start_outreach(stage=stage, mode=mode, limit=limit, interval_sec=interval_sec, company_filter="")
     if act in ("stop", "pause"):
         return stop_outreach()
     if act == "send_one":
