@@ -34,6 +34,20 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+# pythonw.exe has sys.stdout/sys.stderr == None; redirect to wake_hud.log so errors are never silent
+_HUD_LOG_FILE = os.path.join(BASE_DIR, "wake_hud.log")
+if sys.stdout is None or sys.stderr is None:
+    try:
+        if os.path.exists(_HUD_LOG_FILE) and os.path.getsize(_HUD_LOG_FILE) > 512_000:
+            os.remove(_HUD_LOG_FILE)
+        _hud_stream = open(_HUD_LOG_FILE, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        _hud_stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = _hud_stream
+    if sys.stderr is None:
+        sys.stderr = _hud_stream
+
 PORT = int(os.environ.get("ROYALTY_PORT", "8000"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
 ORB_UDP_PORT = int(os.environ.get("ROYALTY_ORB_PORT", "8009"))
@@ -532,61 +546,64 @@ class RoyaltyOrbHUD:
         gdi32.SelectObject.restype = ctypes.c_void_p
 
         def _wnd_proc(hwnd, msg, wparam, lparam):
-            if msg == 0x0201:  # WM_LBUTTONDOWN
-                pt = POINT()
-                user32.GetCursorPos(ctypes.byref(pt))
-                user32.SetCapture(hwnd)
-                self._drag_origin = (pt.x, pt.y, self.orb_x, self.orb_y)
-                self._drag_moved = False
-                return 0
-            elif msg == 0x0200:  # WM_MOUSEMOVE
-                if self._drag_origin:
+            try:
+                if msg == 0x0201:  # WM_LBUTTONDOWN
                     pt = POINT()
                     user32.GetCursorPos(ctypes.byref(pt))
-                    dx = pt.x - self._drag_origin[0]
-                    dy = pt.y - self._drag_origin[1]
-                    if abs(dx) > 4 or abs(dy) > 4:
-                        self._drag_moved = True
-                    self.orb_x = self._drag_origin[2] + dx
-                    self.orb_y = self._drag_origin[3] + dy
-                    user32.SetWindowPos(hwnd, -1, int(self.orb_x), int(self.orb_y), 0, 0, 0x0001 | 0x0010)
-                    self._reposition_pill()
-                elif not self._hover_shown and not self.active_mode:
-                    self._hover_shown = True
-                    self._show_caption("ROYALTY · Click to Talk · Double-Click for UI", 2.2)
-                return 0
-            elif msg == 0x0202:  # WM_LBUTTONUP
-                user32.ReleaseCapture()
-                was_drag = self._drag_moved
-                self._drag_origin = None
-                self._drag_moved = False
-                if was_drag:
-                    self._save_pos()
-                else:
+                    user32.SetCapture(hwnd)
+                    self._drag_origin = (pt.x, pt.y, self.orb_x, self.orb_y)
+                    self._drag_moved = False
+                    return 0
+                elif msg == 0x0200:  # WM_MOUSEMOVE
+                    if self._drag_origin:
+                        pt = POINT()
+                        user32.GetCursorPos(ctypes.byref(pt))
+                        dx = pt.x - self._drag_origin[0]
+                        dy = pt.y - self._drag_origin[1]
+                        if abs(dx) > 4 or abs(dy) > 4:
+                            self._drag_moved = True
+                        self.orb_x = self._drag_origin[2] + dx
+                        self.orb_y = self._drag_origin[3] + dy
+                        user32.SetWindowPos(hwnd, -1, int(self.orb_x), int(self.orb_y), 0, 0, 0x0001 | 0x0010)
+                        self._reposition_pill()
+                    elif not self._hover_shown and not self.active_mode:
+                        self._hover_shown = True
+                        self._show_caption("ROYALTY · Click to Talk · Double-Click for UI", 2.2)
+                    return 0
+                elif msg == 0x0202:  # WM_LBUTTONUP
+                    user32.ReleaseCapture()
+                    was_drag = self._drag_moved
+                    self._drag_origin = None
+                    self._drag_moved = False
+                    if was_drag:
+                        self._save_pos()
+                    else:
+                        if self._pending_click_id:
+                            try:
+                                self.root.after_cancel(self._pending_click_id)
+                            except Exception:
+                                pass
+                        self._pending_click_id = self.root.after(220, self._handle_single_click)
+                    return 0
+                elif msg == 0x0203:  # WM_LBUTTONDBLCLK
                     if self._pending_click_id:
                         try:
                             self.root.after_cancel(self._pending_click_id)
                         except Exception:
                             pass
-                    self._pending_click_id = self.root.after(220, self._handle_single_click)
-                return 0
-            elif msg == 0x0203:  # WM_LBUTTONDBLCLK
-                if self._pending_click_id:
-                    try:
-                        self.root.after_cancel(self._pending_click_id)
-                    except Exception:
-                        pass
-                    self._pending_click_id = None
-                self._open_main_ui()
-                return 0
-            elif msg == 0x0205:  # WM_RBUTTONUP
-                pt = POINT()
-                user32.GetCursorPos(ctypes.byref(pt))
-                self.root.after(0, lambda x=pt.x, y=pt.y: self._popup_menu(x, y))
-                return 0
-            elif msg == 0x02A3:  # WM_MOUSELEAVE
-                self._hover_shown = False
-                return 0
+                        self._pending_click_id = None
+                    self._open_main_ui()
+                    return 0
+                elif msg == 0x0205:  # WM_RBUTTONUP
+                    pt = POINT()
+                    user32.GetCursorPos(ctypes.byref(pt))
+                    self.root.after(0, lambda x=pt.x, y=pt.y: self._popup_menu(x, y))
+                    return 0
+                elif msg == 0x02A3:  # WM_MOUSELEAVE
+                    self._hover_shown = False
+                    return 0
+            except Exception as exc:
+                print(f"[ROYALTY Orb WndProc err] {exc}", flush=True)
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
         self._wnd_proc_ref = WNDPROC(_wnd_proc)
