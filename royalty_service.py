@@ -348,21 +348,22 @@ def _set_tray_tooltip(text: str):
 
 _orb_proc = None
 _orb_proc_lock = threading.Lock()
+_svc_stopping = False
 
 
 def _ensure_orb_running(wait_sec: float = 0.0) -> bool:
-    """Keep the always-live Obsidian & Molten Gold Orb running cleanly in the background."""
+    """Keep the always-live Obsidian & Molten Gold Core running cleanly in the background."""
     global _orb_proc
+    if wake_hud.ping_orb_alive(timeout=0.2):
+        return True
     with _orb_proc_lock:
-        if _orb_proc is None or _orb_proc.poll() is not None:
+        if (_orb_proc is None or _orb_proc.poll() is not None) and not wake_hud.ping_orb_alive(timeout=0.15):
             hud_script = os.path.join(BASE_DIR, "wake_hud.py")
             py_exe = setup_startup.find_pythonw()
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             try:
                 _orb_proc = subprocess.Popen(
                     [py_exe, hud_script],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
                     creationflags=flags,
                 )
             except Exception as exc:
@@ -371,10 +372,24 @@ def _ensure_orb_running(wait_sec: float = 0.0) -> bool:
     if wait_sec > 0:
         deadline = time.monotonic() + wait_sec
         while time.monotonic() < deadline:
-            if wake_hud.notify_orb_signal("SHOW"):
+            if wake_hud.ping_orb_alive(timeout=0.2):
+                wake_hud.notify_orb_signal("SHOW")
                 return True
-            time.sleep(0.1)
+            time.sleep(0.15)
     return True
+
+
+def _orb_watchdog_loop():
+    """Auto-restart the Core HUD within 5s if it ever exits unexpectedly."""
+    while not _svc_stopping:
+        time.sleep(5.0)
+        if _svc_stopping:
+            break
+        try:
+            if (_orb_proc is None or _orb_proc.poll() is not None) and not wake_hud.ping_orb_alive(timeout=0.25):
+                _ensure_orb_running(wait_sec=2.0)
+        except Exception:
+            pass
 
 
 def _svc_udp_listener():
@@ -406,18 +421,18 @@ def _svc_udp_listener():
 
 
 def handle_wake_session():
-    """Activated by 'qwertyuiop' or hotkey: wake the floating Orb instantly WITHOUT opening main UI."""
+    """Activated by 'qwertyuiop' or hotkey: wake the floating Core instantly WITHOUT opening main UI."""
     if not _listen_lock.acquire(blocking=False):
         return
     try:
-        _set_tray_tooltip("ROYALTY — Orb Live (main UI opens only on command)")
+        _set_tray_tooltip("ROYALTY — Core Live (main UI opens only on command)")
         if not _is_port_open(PORT):
             threading.Thread(target=_ensure_server_running, daemon=True).start()
-        if not wake_hud.notify_orb_signal("WAKE"):
-            _ensure_orb_running(wait_sec=2.5)
-            wake_hud.notify_orb_signal("WAKE")
+        if not wake_hud.ping_orb_alive(timeout=0.25):
+            _ensure_orb_running(wait_sec=4.5)
+        wake_hud.notify_orb_signal("WAKE")
     finally:
-        _set_tray_tooltip("ROYALTY — Orb Live | Say 'Arise' or type 'qwertyuiop'")
+        _set_tray_tooltip("ROYALTY — Core Live | Say 'Arise' or type 'qwertyuiop'")
         _listen_lock.release()
 
 
@@ -504,6 +519,8 @@ def _toggle_startup(icon, item):
 
 
 def _quit_service(icon, item):
+    global _svc_stopping
+    _svc_stopping = True
     wake_hud.notify_orb_signal("QUIT")
     _stop_server()
     if _hotkey_thread_id:
@@ -538,7 +555,8 @@ def run_service():
     threading.Thread(target=_hotkey_loop, daemon=True, name="RoyaltyHotkeys").start()
     threading.Thread(target=_svc_udp_listener, daemon=True, name="RoyaltyOrbCtrl").start()
     threading.Thread(target=voice.warmup_connections, daemon=True, name="RoyaltyWarmup").start()
-    _ensure_orb_running()
+    _ensure_orb_running(wait_sec=2.0)
+    threading.Thread(target=_orb_watchdog_loop, daemon=True, name="RoyaltyOrbWatchdog").start()
 
     menu = pystray.Menu(
         pystray.MenuItem('Activate Floating Orb ("Arise")', lambda icon, item: trigger_wake_listen(), default=True),

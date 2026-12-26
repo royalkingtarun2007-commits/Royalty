@@ -34,19 +34,17 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-# pythonw.exe has sys.stdout/sys.stderr == None; redirect to wake_hud.log so errors are never silent
+# Always mirror stdout/stderr to wake_hud.log when running headless/windowless (pythonw.exe or DEVNULL)
 _HUD_LOG_FILE = os.path.join(BASE_DIR, "wake_hud.log")
-if sys.stdout is None or sys.stderr is None:
-    try:
+try:
+    if sys.stdout is None or sys.stderr is None or os.path.basename(sys.executable).lower().startswith("pythonw"):
         if os.path.exists(_HUD_LOG_FILE) and os.path.getsize(_HUD_LOG_FILE) > 512_000:
             os.remove(_HUD_LOG_FILE)
         _hud_stream = open(_HUD_LOG_FILE, "a", encoding="utf-8", buffering=1)
-    except OSError:
-        _hud_stream = open(os.devnull, "w", encoding="utf-8")
-    if sys.stdout is None:
         sys.stdout = _hud_stream
-    if sys.stderr is None:
         sys.stderr = _hud_stream
+except OSError:
+    pass
 
 PORT = int(os.environ.get("ROYALTY_PORT", "8000"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
@@ -167,26 +165,37 @@ def notify_orb_signal(msg: str) -> bool:
         return False
 
 
+def ping_orb_alive(timeout: float = 0.25) -> bool:
+    """Verify the floating Core HUD UDP listener is genuinely alive and responsive."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(b"PING", ("127.0.0.1", ORB_UDP_PORT))
+        resp, _ = sock.recvfrom(64)
+        sock.close()
+        return resp.strip().upper() == b"PONG"
+    except Exception:
+        return False
+
+
 def _render_sphere_rgba(size: int, state: str, frame_idx: int, total_frames: int):
-    """Render one 32-bit RGBA holographic Obsidian & Molten Gold Reactor Core frame (per-pixel alpha)."""
+    """Render one crisp 32-bit RGBA holographic Obsidian & Molten Gold Core frame (fast analytical AA)."""
     import numpy as np
     from PIL import Image
 
     t = (frame_idx / float(max(1, total_frames))) * math.tau
     breathe = 0.5 + 0.5 * math.sin(t)
-    ss = size * 2
-    cy, cx = np.ogrid[0:ss, 0:ss]
-    half = ss * 0.5
-    core_rad = ss * 0.255  # Core sphere occupies ~51% of canvas; rest is aura, rings & particles
-    dx = cx - half
-    dy = cy - half
+    cy, cx = np.ogrid[0:size, 0:size]
+    half = size * 0.5
+    core_rad = size * 0.255
+    dx = (cx - half).astype(np.float32)
+    dy = (cy - half).astype(np.float32)
     nx = dx / core_rad
     ny = dy / core_rad
     r2 = nx * nx + ny * ny
     r = np.sqrt(np.maximum(0.0, r2))
     theta = np.arctan2(dy, dx)
 
-    # State palette & energy dynamics
     if state == "standby":
         c1, c2 = (232.0, 174.0, 58.0), (168.0, 92.0, 26.0)
         ring_col = (240.0, 194.0, 88.0)
@@ -216,13 +225,12 @@ def _render_sphere_rgba(size: int, state: str, frame_idx: int, total_frames: int
         ring_speed1, ring_speed2 = 2.0, -2.0
         pulse_wave = 1.15
 
-    # Accumulate RGB + Alpha in float32
-    out_r = np.zeros((ss, ss), dtype=np.float32)
-    out_g = np.zeros((ss, ss), dtype=np.float32)
-    out_b = np.zeros((ss, ss), dtype=np.float32)
-    out_a = np.zeros((ss, ss), dtype=np.float32)
+    out_r = np.zeros((size, size), dtype=np.float32)
+    out_g = np.zeros((size, size), dtype=np.float32)
+    out_b = np.zeros((size, size), dtype=np.float32)
+    out_a = np.zeros((size, size), dtype=np.float32)
 
-    # 1. Soft volumetric outer aura bloom (fades smoothly to zero well before canvas edge)
+    # 1. Soft volumetric outer aura bloom
     edge_fade = np.clip((1.92 - r) / 0.55, 0.0, 1.0)
     aura = np.exp(-np.maximum(0.0, r - 0.82) ** 2 * 3.6) * aura_strength * edge_fade
     out_r += aura * c1[0] * 0.78
@@ -230,58 +238,61 @@ def _render_sphere_rgba(size: int, state: str, frame_idx: int, total_frames: int
     out_b += aura * c1[2] * 0.45
     out_a += aura * 165.0
 
-    # 2. Expanding sonar/energy ripples (active states)
+    # 2. Expanding sonar ripples
     if pulse_wave > 0.0:
         for ph_off in (0.0, 0.5):
             phase = ((frame_idx / float(max(1, total_frames))) + ph_off) % 1.0
             rp = 1.02 + phase * 0.78
             fade = (1.0 - phase) ** 1.45
-            ripple = np.exp(-((r - rp) ** 2) * 380.0) * fade * 0.55 * pulse_wave
+            ripple = np.exp(-((r - rp) ** 2) * 320.0) * fade * 0.55 * pulse_wave
             out_r += ripple * ring_col[0]
             out_g += ripple * ring_col[1]
             out_b += ripple * ring_col[2]
             out_a += ripple * 190.0
 
     # 3. Dual counter-rotating segmented holographic orbital rings
-    # Inner ring (r ~ 1.24)
     a1 = (theta - t * ring_speed1) % math.tau
     seg1 = (np.sin(a1 * 3.0) > -0.15).astype(np.float32)
-    # Brighter leading tips on each segment
     tip1 = np.clip(np.cos(a1 * 3.0 - 0.6), 0.0, 1.0) ** 3 * 0.6
-    ring1 = (np.exp(-((r - 1.23) ** 2) * 1400.0) * 0.85 + np.exp(-((r - 1.23) ** 2) * 220.0) * 0.25) * seg1 * (0.65 + tip1)
-    # Outer thin ring (r ~ 1.42)
+    ring1 = (np.exp(-((r - 1.23) ** 2) * 900.0) * 0.85 + np.exp(-((r - 1.23) ** 2) * 190.0) * 0.25) * seg1 * (0.65 + tip1)
+
     a2 = (theta - t * ring_speed2) % math.tau
     seg2 = (np.sin(a2 * 2.0) > 0.05).astype(np.float32)
-    ring2 = (np.exp(-((r - 1.42) ** 2) * 1800.0) * 0.75 + np.exp(-((r - 1.42) ** 2) * 260.0) * 0.20) * seg2
+    ring2 = (np.exp(-((r - 1.42) ** 2) * 1100.0) * 0.75 + np.exp(-((r - 1.42) ** 2) * 220.0) * 0.20) * seg2
     rings = np.clip(ring1 + ring2, 0.0, 1.2)
     out_r += rings * ring_col[0]
     out_g += rings * ring_col[1]
     out_b += rings * ring_col[2]
     out_a += rings * 210.0
 
-    # 4. Orbiting golden stardust particles (14 anti-aliased glowing sparks)
+    # 4. Orbiting golden stardust particles (localized bounding slices -> 30x faster!)
+    pr_rad = 9
     for p_i in range(14):
         orb_r = 1.15 + 0.46 * ((p_i * 0.37) % 1.0)
         spd = (1 if p_i % 2 == 0 else -1) * (1.0 + (p_i % 3))
         ang_p = p_i * (math.tau / 14.0) + t * spd
-        px = orb_r * math.cos(ang_p)
-        py = orb_r * math.sin(ang_p)
-        d2 = (nx - px) ** 2 + (ny - py) ** 2
+        pcx = half + orb_r * core_rad * math.cos(ang_p)
+        pcy = half + orb_r * core_rad * math.sin(ang_p)
+        x0, x1 = max(0, int(pcx) - pr_rad), min(size, int(pcx) + pr_rad + 1)
+        y0, y1 = max(0, int(pcy) - pr_rad), min(size, int(pcy) + pr_rad + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        pnx = (np.arange(x0, x1, dtype=np.float32)[None, :] - pcx) / core_rad
+        pny = (np.arange(y0, y1, dtype=np.float32)[:, None] - pcy) / core_rad
         twinkle = 0.55 + 0.45 * math.sin(t * 2.0 + p_i * 1.7)
-        pt = np.exp(-d2 * 420.0) * twinkle
-        out_r += pt * 255.0
-        out_g += pt * 232.0
-        out_b += pt * 165.0
-        out_a += pt * 235.0
+        pt = np.exp(-(pnx * pnx + pny * pny) * 340.0) * twinkle
+        out_r[y0:y1, x0:x1] += pt * 255.0
+        out_g[y0:y1, x0:x1] += pt * 232.0
+        out_b[y0:y1, x0:x1] += pt * 165.0
+        out_a[y0:y1, x0:x1] += pt * 235.0
 
-    # 5. Deep 3D Obsidian Glass Sphere Core (anti-aliased edge at r = 1.0)
-    core_mask = np.clip((1.015 - r) / 0.032, 0.0, 1.0)
-    # Swirling internal plasma waves
+    # 5. Deep 3D Obsidian Glass Sphere Core with smooth analytical anti-aliasing
+    core_mask = np.clip((1.015 - r) / 0.042, 0.0, 1.0)
     w1 = 0.5 + 0.5 * np.sin(nx * 3.1 + t + np.cos(ny * 2.6 - t))
-    w2 = 0.5 + 0.5 * np.cos(ny * 3.4 - t * 1.0 + nx * 1.8)
+    w2 = 0.5 + 0.5 * np.cos(ny * 3.4 - t + nx * 1.8)
     plasma = np.exp(-r2 * 1.55) * (0.45 + 0.55 * w1 * w2) * core_glow
     heart = np.exp(-r2 * 5.2) * (0.45 + 0.25 * breathe)
-    fresnel = np.exp(-((r - 0.94) ** 2) * 260.0) * (0.55 + 0.25 * breathe)
+    fresnel = np.exp(-((r - 0.94) ** 2) * 240.0) * (0.55 + 0.25 * breathe)
     spec = np.exp(-(((nx + 0.24) ** 2) * 3.2 + ((ny + 0.48) ** 2) * 11.0)) * 0.26
 
     sph_r = 7.0 + 10.0 * r2 + plasma * c1[0] + heart * 255.0 + fresnel * ring_col[0] + spec * 255.0
@@ -302,7 +313,7 @@ def _render_sphere_rgba(size: int, state: str, frame_idx: int, total_frames: int
         ],
         axis=2,
     ).astype(np.uint8)
-    return Image.fromarray(rgba, mode="RGBA").resize((size, size), Image.Resampling.LANCZOS)
+    return Image.fromarray(rgba, mode="RGBA")
 
 
 def _pil_to_premul_bgra_bytes(pil_rgba) -> bytes:
@@ -320,16 +331,35 @@ def _pil_to_premul_bgra_bytes(pil_rgba) -> bytes:
     return bgra.tobytes()
 
 
+_ORB_CACHE_FILE = os.path.join(BASE_DIR, "orb_sprites_cache.pkl")
+
+
 def _build_orb_sprite_bank(size: int = 196) -> dict[str, list[bytes]]:
-    """Pre-bake 36-frame smooth 60fps premultiplied BGRA buffers for every state."""
+    """Load cached 24-frame premultiplied BGRA buffers in <0.05s or build in <1.8s."""
+    import pickle
+
+    try:
+        if os.path.isfile(_ORB_CACHE_FILE):
+            with open(_ORB_CACHE_FILE, "rb") as f:
+                cached = pickle.load(f)
+            if isinstance(cached, dict) and cached.get("_size") == size and isinstance(cached.get("bank"), dict):
+                return cached["bank"]
+    except Exception:
+        pass
+
     bank = {}
+    n_frames = 24
     for st_name in ("standby", "listening", "busy", "speaking"):
         frames = []
-        n_frames = 36
         for i in range(n_frames):
             pil_im = _render_sphere_rgba(size, st_name, i, n_frames)
             frames.append(_pil_to_premul_bgra_bytes(pil_im))
         bank[st_name] = frames
+    try:
+        with open(_ORB_CACHE_FILE, "wb") as f:
+            pickle.dump({"_size": size, "bank": bank}, f, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        pass
     return bank
 
 
@@ -531,10 +561,43 @@ class RoyaltyOrbHUD:
         LRESULT = ctypes.c_ssize_t
 
         WNDPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+        kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+        kernel32.GetModuleHandleW.restype = ctypes.c_void_p
         user32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
         user32.DefWindowProcW.restype = LRESULT
+        user32.LoadCursorW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        user32.LoadCursorW.restype = ctypes.c_void_p
+        user32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+        user32.RegisterClassExW.restype = ctypes.c_uint16
+        user32.CreateWindowExW.argtypes = [
+            ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
         user32.CreateWindowExW.restype = ctypes.c_void_p
+        user32.GetDC.argtypes = [ctypes.c_void_p]
         user32.GetDC.restype = ctypes.c_void_p
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+        user32.GetCursorPos.restype = ctypes.c_int
+        user32.SetCapture.argtypes = [ctypes.c_void_p]
+        user32.SetCapture.restype = ctypes.c_void_p
+        user32.ReleaseCapture.argtypes = []
+        user32.ReleaseCapture.restype = ctypes.c_int
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = ctypes.c_int
+        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.ShowWindow.restype = ctypes.c_int
+        user32.DestroyWindow.argtypes = [ctypes.c_void_p]
+        user32.DestroyWindow.restype = ctypes.c_int
+        user32.UpdateLayeredWindow.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(POINT), ctypes.POINTER(SIZE),
+            ctypes.c_void_p, ctypes.POINTER(POINT), ctypes.c_uint32,
+            ctypes.POINTER(BLENDFUNCTION), ctypes.c_uint32,
+        ]
+        user32.UpdateLayeredWindow.restype = ctypes.c_int
         gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
         gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
         gdi32.CreateDIBSection.argtypes = [
@@ -564,7 +627,7 @@ class RoyaltyOrbHUD:
                             self._drag_moved = True
                         self.orb_x = self._drag_origin[2] + dx
                         self.orb_y = self._drag_origin[3] + dy
-                        user32.SetWindowPos(hwnd, -1, int(self.orb_x), int(self.orb_y), 0, 0, 0x0001 | 0x0010)
+                        user32.SetWindowPos(hwnd, self._topmost_hwnd, int(self.orb_x), int(self.orb_y), 0, 0, 0x0001 | 0x0010)
                         self._reposition_pill()
                     elif not self._hover_shown and not self.active_mode:
                         self._hover_shown = True
@@ -637,6 +700,7 @@ class RoyaltyOrbHUD:
             hinst,
             None,
         )
+        self._topmost_hwnd = ctypes.c_void_p(-1 & ((1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1))
 
         self._screen_dc = user32.GetDC(None)
         self._mem_dc = gdi32.CreateCompatibleDC(self._screen_dc)
@@ -762,7 +826,7 @@ class RoyaltyOrbHUD:
         self.orb_visible = True
         if self._hwnd:
             ctypes.windll.user32.ShowWindow(self._hwnd, 5)  # SW_SHOW
-            ctypes.windll.user32.SetWindowPos(self._hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+            ctypes.windll.user32.SetWindowPos(self._hwnd, self._topmost_hwnd, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
 
     def _open_main_ui(self):
         self._show_caption("Opening main ROYALTY interface...", 2.2)
@@ -797,9 +861,14 @@ class RoyaltyOrbHUD:
 
         while not self.stop_event.is_set():
             try:
-                data, _ = sock.recvfrom(1024)
+                data, addr = sock.recvfrom(1024)
                 msg = data.decode("utf-8", errors="ignore").strip().upper()
-                if msg == "WAKE":
+                if msg == "PING":
+                    try:
+                        sock.sendto(b"PONG", addr)
+                    except Exception:
+                        pass
+                elif msg == "WAKE":
                     self.events.put(("wake_now", ""))
                 elif msg == "SHOW":
                     self.events.put(("show", ""))

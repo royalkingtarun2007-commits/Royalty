@@ -37,6 +37,8 @@ voice_tmp_*
 *.wav
 
 # Python & IDE caches
+orb_state.json
+orb_sprites_cache.pkl
 __pycache__/
 *.py[cod]
 .venv/
