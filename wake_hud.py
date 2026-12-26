@@ -179,130 +179,109 @@ def ping_orb_alive(timeout: float = 0.25) -> bool:
 
 
 def _render_sphere_rgba(size: int, state: str, frame_idx: int, total_frames: int):
-    """Render one crisp 32-bit RGBA holographic Obsidian & Molten Gold Core frame (fast analytical AA)."""
+    """Render one crisp 32-bit RGBA calm Obsidian Glass & Molten Gold Core frame (NO spinning!)."""
     import numpy as np
     from PIL import Image
 
     t = (frame_idx / float(max(1, total_frames))) * math.tau
-    breathe = 0.5 + 0.5 * math.sin(t)
+    breathe = 0.5 + 0.5 * math.sin(t)  # Smooth 0..1 peaceful breathing cycle
+    slow_wave = 0.5 + 0.5 * math.cos(t)
     cy, cx = np.ogrid[0:size, 0:size]
     half = size * 0.5
-    core_rad = size * 0.255
+    core_rad = size * 0.275
     dx = (cx - half).astype(np.float32)
     dy = (cy - half).astype(np.float32)
     nx = dx / core_rad
     ny = dy / core_rad
     r2 = nx * nx + ny * ny
     r = np.sqrt(np.maximum(0.0, r2))
-    theta = np.arctan2(dy, dx)
 
+    # Distinct, calm luxury palettes per state (ZERO spinning rings or darting dots)
     if state == "standby":
-        c1, c2 = (232.0, 174.0, 58.0), (168.0, 92.0, 26.0)
-        ring_col = (240.0, 194.0, 88.0)
-        core_glow = 0.58 + 0.16 * breathe
-        aura_strength = 0.34 + 0.10 * breathe
-        ring_speed1, ring_speed2 = 1.0, -1.0
-        pulse_wave = 0.0
+        c1, c2 = (224.0, 168.0, 62.0), (146.0, 82.0, 26.0)
+        rim_col = (228.0, 182.0, 92.0)
+        core_glow = 0.50 + 0.16 * breathe
+        aura_strength = 0.22 + 0.10 * breathe
+        bezel_alpha = 0.42 + 0.12 * breathe
+        ripple_strength = 0.0
     elif state == "listening":
-        c1, c2 = (255.0, 214.0, 106.0), (242.0, 138.0, 36.0)
-        ring_col = (255.0, 226.0, 128.0)
-        core_glow = 0.88 + 0.22 * breathe
-        aura_strength = 0.56 + 0.18 * breathe
-        ring_speed1, ring_speed2 = 2.0, -2.0
-        pulse_wave = 1.0
+        c1, c2 = (255.0, 214.0, 108.0), (228.0, 136.0, 38.0)
+        rim_col = (255.0, 228.0, 138.0)
+        core_glow = 0.84 + 0.22 * breathe
+        aura_strength = 0.46 + 0.18 * breathe
+        bezel_alpha = 0.78 + 0.18 * breathe
+        ripple_strength = 0.85
     elif state == "busy":
-        c1, c2 = (255.0, 202.0, 92.0), (166.0, 104.0, 238.0)
-        ring_col = (235.0, 186.0, 255.0)
-        core_glow = 0.84 + 0.20 * math.sin(t * 2.0)
-        aura_strength = 0.54 + 0.14 * math.sin(t * 2.0)
-        ring_speed1, ring_speed2 = 3.0, -3.0
-        pulse_wave = 0.65
+        c1, c2 = (244.0, 194.0, 88.0), (158.0, 106.0, 232.0)
+        rim_col = (224.0, 178.0, 250.0)
+        core_glow = 0.76 + 0.24 * breathe
+        aura_strength = 0.40 + 0.16 * breathe
+        bezel_alpha = 0.70 + 0.20 * breathe
+        ripple_strength = 0.55
     else:  # speaking
-        c1, c2 = (255.0, 224.0, 132.0), (88.0, 216.0, 168.0)
-        ring_col = (146.0, 240.0, 196.0)
-        core_glow = 0.90 + 0.24 * math.sin(t * 2.0)
-        aura_strength = 0.58 + 0.18 * math.sin(t * 2.0)
-        ring_speed1, ring_speed2 = 2.0, -2.0
-        pulse_wave = 1.15
+        c1, c2 = (255.0, 224.0, 134.0), (88.0, 212.0, 166.0)
+        rim_col = (146.0, 238.0, 196.0)
+        core_glow = 0.88 + 0.22 * breathe
+        aura_strength = 0.48 + 0.18 * breathe
+        bezel_alpha = 0.80 + 0.18 * breathe
+        ripple_strength = 0.95
 
     out_r = np.zeros((size, size), dtype=np.float32)
     out_g = np.zeros((size, size), dtype=np.float32)
     out_b = np.zeros((size, size), dtype=np.float32)
     out_a = np.zeros((size, size), dtype=np.float32)
 
-    # 1. Soft volumetric outer aura bloom
-    edge_fade = np.clip((1.92 - r) / 0.55, 0.0, 1.0)
-    aura = np.exp(-np.maximum(0.0, r - 0.82) ** 2 * 3.6) * aura_strength * edge_fade
-    out_r += aura * c1[0] * 0.78
-    out_g += aura * c1[1] * 0.68
-    out_b += aura * c1[2] * 0.45
-    out_a += aura * 165.0
+    # 1. Soft volumetric ambient outer halo (smooth fade to zero well before canvas edge)
+    edge_fade = np.clip((1.78 - r) / 0.52, 0.0, 1.0)
+    aura = np.exp(-np.maximum(0.0, r - 0.84) ** 2 * 4.2) * aura_strength * edge_fade
+    out_r += aura * c1[0] * 0.82
+    out_g += aura * c1[1] * 0.72
+    out_b += aura * c1[2] * 0.46
+    out_a += aura * 155.0
 
-    # 2. Expanding sonar ripples
-    if pulse_wave > 0.0:
-        for ph_off in (0.0, 0.5):
-            phase = ((frame_idx / float(max(1, total_frames))) + ph_off) % 1.0
-            rp = 1.02 + phase * 0.78
-            fade = (1.0 - phase) ** 1.45
-            ripple = np.exp(-((r - rp) ** 2) * 320.0) * fade * 0.55 * pulse_wave
-            out_r += ripple * ring_col[0]
-            out_g += ripple * ring_col[1]
-            out_b += ripple * ring_col[2]
-            out_a += ripple * 190.0
+    # 2. Calm static hairline precision bezel ring (NO rotation!)
+    bezel = np.exp(-((r - 1.13) ** 2) * 1400.0) * bezel_alpha
+    out_r += bezel * rim_col[0]
+    out_g += bezel * rim_col[1]
+    out_b += bezel * rim_col[2]
+    out_a += bezel * 205.0
 
-    # 3. Dual counter-rotating segmented holographic orbital rings
-    a1 = (theta - t * ring_speed1) % math.tau
-    seg1 = (np.sin(a1 * 3.0) > -0.15).astype(np.float32)
-    tip1 = np.clip(np.cos(a1 * 3.0 - 0.6), 0.0, 1.0) ** 3 * 0.6
-    ring1 = (np.exp(-((r - 1.23) ** 2) * 900.0) * 0.85 + np.exp(-((r - 1.23) ** 2) * 190.0) * 0.25) * seg1 * (0.65 + tip1)
+    # 3. Gentle expanding radial breath ripple ONLY when active (listening / busy / speaking)
+    if ripple_strength > 0.0:
+        phase = frame_idx / float(max(1, total_frames))
+        rp = 1.06 + phase * 0.62
+        fade = (1.0 - phase) ** 1.65
+        ripple = np.exp(-((r - rp) ** 2) * 320.0) * fade * 0.55 * ripple_strength
+        out_r += ripple * rim_col[0]
+        out_g += ripple * rim_col[1]
+        out_b += ripple * rim_col[2]
+        out_a += ripple * 185.0
 
-    a2 = (theta - t * ring_speed2) % math.tau
-    seg2 = (np.sin(a2 * 2.0) > 0.05).astype(np.float32)
-    ring2 = (np.exp(-((r - 1.42) ** 2) * 1100.0) * 0.75 + np.exp(-((r - 1.42) ** 2) * 220.0) * 0.20) * seg2
-    rings = np.clip(ring1 + ring2, 0.0, 1.2)
-    out_r += rings * ring_col[0]
-    out_g += rings * ring_col[1]
-    out_b += rings * ring_col[2]
-    out_a += rings * 210.0
+    # 4. Deep 3D Obsidian Glass Sphere Core with calm breathing molten-gold interior
+    core_mask = np.clip((1.015 - r) / 0.038, 0.0, 1.0)
+    # Symmetrical lower-center warm golden heart gently swelling vertically (no circular orbit!)
+    heart_y = 0.22 - 0.14 * breathe if state == "standby" else 0.08 - 0.08 * breathe
+    lower_glow = np.exp(-(nx * nx * 1.65 + (ny - heart_y) ** 2 * 1.85)) * core_glow
+    secondary = np.exp(-((nx + 0.16 * (slow_wave - 0.5)) ** 2 * 2.2 + (ny - 0.28) ** 2 * 2.4)) * (0.28 + 0.14 * slow_wave)
+    center_spark = np.exp(-(r2 * 18.0)) * (0.18 + 0.22 * breathe)
 
-    # 4. Orbiting golden stardust particles (localized bounding slices -> 30x faster!)
-    pr_rad = 9
-    for p_i in range(14):
-        orb_r = 1.15 + 0.46 * ((p_i * 0.37) % 1.0)
-        spd = (1 if p_i % 2 == 0 else -1) * (1.0 + (p_i % 3))
-        ang_p = p_i * (math.tau / 14.0) + t * spd
-        pcx = half + orb_r * core_rad * math.cos(ang_p)
-        pcy = half + orb_r * core_rad * math.sin(ang_p)
-        x0, x1 = max(0, int(pcx) - pr_rad), min(size, int(pcx) + pr_rad + 1)
-        y0, y1 = max(0, int(pcy) - pr_rad), min(size, int(pcy) + pr_rad + 1)
-        if x1 <= x0 or y1 <= y0:
-            continue
-        pnx = (np.arange(x0, x1, dtype=np.float32)[None, :] - pcx) / core_rad
-        pny = (np.arange(y0, y1, dtype=np.float32)[:, None] - pcy) / core_rad
-        twinkle = 0.55 + 0.45 * math.sin(t * 2.0 + p_i * 1.7)
-        pt = np.exp(-(pnx * pnx + pny * pny) * 340.0) * twinkle
-        out_r[y0:y1, x0:x1] += pt * 255.0
-        out_g[y0:y1, x0:x1] += pt * 232.0
-        out_b[y0:y1, x0:x1] += pt * 165.0
-        out_a[y0:y1, x0:x1] += pt * 235.0
+    # Subtle 4-point royal star glint inside the heart (static orientation, soft twinkle only)
+    star_h = np.exp(-((ny * 12.0) ** 2 + (nx * 2.8) ** 2))
+    star_v = np.exp(-((nx * 12.0) ** 2 + (ny * 2.8) ** 2))
+    star = np.clip(star_h + star_v, 0.0, 1.0) * (0.14 + 0.18 * breathe) * (0.45 if state == "standby" else 0.90)
 
-    # 5. Deep 3D Obsidian Glass Sphere Core with smooth analytical anti-aliasing
-    core_mask = np.clip((1.015 - r) / 0.042, 0.0, 1.0)
-    w1 = 0.5 + 0.5 * np.sin(nx * 3.1 + t + np.cos(ny * 2.6 - t))
-    w2 = 0.5 + 0.5 * np.cos(ny * 3.4 - t + nx * 1.8)
-    plasma = np.exp(-r2 * 1.55) * (0.45 + 0.55 * w1 * w2) * core_glow
-    heart = np.exp(-r2 * 5.2) * (0.45 + 0.25 * breathe)
-    fresnel = np.exp(-((r - 0.94) ** 2) * 240.0) * (0.55 + 0.25 * breathe)
-    spec = np.exp(-(((nx + 0.24) ** 2) * 3.2 + ((ny + 0.48) ** 2) * 11.0)) * 0.26
+    # Crisp glass Fresnel rim + curved upper specular highlight
+    fresnel = np.exp(-((r - 0.945) ** 2) * 260.0) * (0.48 + 0.22 * breathe)
+    spec = np.exp(-(((nx + 0.22) ** 2) * 2.8 + ((ny + 0.52) ** 2) * 12.0)) * 0.26
 
-    sph_r = 7.0 + 10.0 * r2 + plasma * c1[0] + heart * 255.0 + fresnel * ring_col[0] + spec * 255.0
-    sph_g = 9.0 + 12.0 * r2 + plasma * c1[1] + heart * 224.0 + fresnel * ring_col[1] + spec * 246.0
-    sph_b = 18.0 + 18.0 * r2 + plasma * c2[2] * 0.8 + heart * 150.0 + fresnel * ring_col[2] + spec * 228.0
+    sph_r = 6.0 + 8.0 * r2 + lower_glow * c1[0] + secondary * c2[0] + (center_spark + star) * 255.0 + fresnel * rim_col[0] + spec * 255.0
+    sph_g = 8.0 + 10.0 * r2 + lower_glow * c1[1] + secondary * c2[1] + (center_spark + star) * 234.0 + fresnel * rim_col[1] + spec * 246.0
+    sph_b = 15.0 + 16.0 * r2 + lower_glow * c1[2] * 0.52 + secondary * c2[2] + (center_spark + star) * 172.0 + fresnel * rim_col[2] + spec * 228.0
 
-    out_r = out_r * (1.0 - core_mask) + np.maximum(out_r * 0.35, sph_r) * core_mask
-    out_g = out_g * (1.0 - core_mask) + np.maximum(out_g * 0.35, sph_g) * core_mask
-    out_b = out_b * (1.0 - core_mask) + np.maximum(out_b * 0.35, sph_b) * core_mask
-    out_a = np.maximum(out_a, core_mask * 248.0)
+    out_r = out_r * (1.0 - core_mask) + np.maximum(out_r * 0.28, sph_r) * core_mask
+    out_g = out_g * (1.0 - core_mask) + np.maximum(out_g * 0.28, sph_g) * core_mask
+    out_b = out_b * (1.0 - core_mask) + np.maximum(out_b * 0.28, sph_b) * core_mask
+    out_a = np.maximum(out_a, core_mask * 250.0)
 
     rgba = np.stack(
         [
@@ -331,7 +310,7 @@ def _pil_to_premul_bgra_bytes(pil_rgba) -> bytes:
     return bgra.tobytes()
 
 
-_ORB_CACHE_FILE = os.path.join(BASE_DIR, "orb_sprites_cache.pkl")
+_ORB_CACHE_FILE = os.path.join(BASE_DIR, "orb_sprites_v3.pkl")
 
 
 def _build_orb_sprite_bank(size: int = 196) -> dict[str, list[bytes]]:
@@ -401,8 +380,8 @@ def _prewarm_orb_audio():
         pass
 
 
-def _speak_fast_cached(phrase: str):
-    """Speak pre-cached short phrase cleanly, falling back to voice.speak if uncached."""
+def _speak_fast_cached(phrase: str, allow_network: bool = False):
+    """Speak pre-cached short phrase cleanly with ZERO blocking network call unless allowed."""
     try:
         import voice
 
@@ -414,7 +393,8 @@ def _speak_fast_cached(phrase: str):
         if cached and hasattr(voice, "_play_mp3_bytes"):
             voice._play_mp3_bytes(cached)
             return
-        voice.speak(phrase, smart_rewrite=False)
+        if allow_network:
+            voice.speak(phrase, smart_rewrite=False)
     except Exception:
         pass
 
@@ -507,7 +487,7 @@ class RoyaltyOrbHUD:
         self._caption_hide_at = 0.0
         self._drag_origin = None
         self._drag_moved = False
-        self._pending_click_id = None
+        self._click_deadline = 0.0
         self._hover_shown = False
 
         # Hidden Tk utility root solely for glass status pill, popup menu & main loop
@@ -609,6 +589,7 @@ class RoyaltyOrbHUD:
         gdi32.SelectObject.restype = ctypes.c_void_p
 
         def _wnd_proc(hwnd, msg, wparam, lparam):
+            # ZERO tkinter calls inside Win32 WNDPROC! Only queue events to prevent UI deadlock/freeze.
             try:
                 if msg == 0x0201:  # WM_LBUTTONDOWN
                     pt = POINT()
@@ -628,10 +609,10 @@ class RoyaltyOrbHUD:
                         self.orb_x = self._drag_origin[2] + dx
                         self.orb_y = self._drag_origin[3] + dy
                         user32.SetWindowPos(hwnd, self._topmost_hwnd, int(self.orb_x), int(self.orb_y), 0, 0, 0x0001 | 0x0010)
-                        self._reposition_pill()
+                        self.events.put(("reposition_pill", ""))
                     elif not self._hover_shown and not self.active_mode:
                         self._hover_shown = True
-                        self._show_caption("ROYALTY · Click to Talk · Double-Click for UI", 2.2)
+                        self.events.put(("caption", ("ROYALTY · Click to Talk · Double-Click for UI", 2.2)))
                     return 0
                 elif msg == 0x0202:  # WM_LBUTTONUP
                     user32.ReleaseCapture()
@@ -639,28 +620,18 @@ class RoyaltyOrbHUD:
                     self._drag_origin = None
                     self._drag_moved = False
                     if was_drag:
-                        self._save_pos()
+                        self.events.put(("save_pos", ""))
                     else:
-                        if self._pending_click_id:
-                            try:
-                                self.root.after_cancel(self._pending_click_id)
-                            except Exception:
-                                pass
-                        self._pending_click_id = self.root.after(220, self._handle_single_click)
+                        self._click_deadline = time.monotonic() + 0.19
                     return 0
                 elif msg == 0x0203:  # WM_LBUTTONDBLCLK
-                    if self._pending_click_id:
-                        try:
-                            self.root.after_cancel(self._pending_click_id)
-                        except Exception:
-                            pass
-                        self._pending_click_id = None
-                    self._open_main_ui()
+                    self._click_deadline = 0.0
+                    self.events.put(("open_ui", ""))
                     return 0
                 elif msg == 0x0205:  # WM_RBUTTONUP
                     pt = POINT()
                     user32.GetCursorPos(ctypes.byref(pt))
-                    self.root.after(0, lambda x=pt.x, y=pt.y: self._popup_menu(x, y))
+                    self.events.put(("popup_menu", (pt.x, pt.y)))
                     return 0
                 elif msg == 0x02A3:  # WM_MOUSELEAVE
                     self._hover_shown = False
@@ -738,7 +709,7 @@ class RoyaltyOrbHUD:
         )
 
     def _handle_single_click(self):
-        self._pending_click_id = None
+        self._click_deadline = 0.0
         if self.active_mode:
             if self.orb_state == "speaking":
                 try:
@@ -1118,6 +1089,10 @@ class RoyaltyOrbHUD:
                 time.sleep(1.0)
 
     def _tick(self):
+        # Process debounced single click safely on Tk main loop (never inside Win32 WNDPROC!)
+        if self._click_deadline and time.monotonic() >= self._click_deadline:
+            self._handle_single_click()
+
         while not self.events.empty():
             ev, val = self.events.get_nowait()
             if ev == "wake_now":
@@ -1131,15 +1106,25 @@ class RoyaltyOrbHUD:
                     threading.Thread(target=self._execute_command_async, args=(cmd,), daemon=True).start()
                 else:
                     self.orb_state = "listening"
-                    self._show_caption("At your command — Listening...", 3.5)
-                    threading.Thread(target=lambda: self._speak_with_orb("At your command.", cached_only=True), daemon=True).start()
+                    self.frame_idx = 0
+                    self._show_caption("Listening — speak now...", 0.0)
             elif ev == "standby":
                 self._enter_standby()
             elif ev == "state":
-                self.orb_state = str(val)
+                new_st = str(val)
+                if new_st != self.orb_state:
+                    self.orb_state = new_st
+                    self.frame_idx = 0
             elif ev == "caption":
                 txt, dur = val
                 self._show_caption(txt, dur)
+            elif ev == "reposition_pill":
+                self._reposition_pill()
+            elif ev == "save_pos":
+                self._save_pos()
+            elif ev == "popup_menu":
+                px, py = val
+                self._popup_menu(px, py)
             elif ev == "show":
                 self._show_orb()
             elif ev == "hide":
@@ -1163,8 +1148,8 @@ class RoyaltyOrbHUD:
             self.pill_win.withdraw()
 
         if self.orb_visible:
-            # Smooth 36fps holographic rings, orbiting particles & reactive energy waves
-            stride = 2 if self.orb_state == "standby" else 1
+            # Serene, calm breathing cycle (slow & majestic in Standby; smooth gentle pulse when active)
+            stride = 3 if self.orb_state == "standby" else 2
             self.tick_acc += 1
             if self.tick_acc >= stride:
                 self.tick_acc = 0
@@ -1173,12 +1158,12 @@ class RoyaltyOrbHUD:
                 self._push_orb_frame(frames[self.frame_idx])
 
         if not self.stop_event.is_set():
-            self.root.after(28, self._tick)
+            self.root.after(42, self._tick)
 
     def run(self):
         threading.Thread(target=self._udp_listener, daemon=True, name="OrbUDP").start()
         threading.Thread(target=self._audio_worker, daemon=True, name="OrbAudio").start()
-        self.root.after(28, self._tick)
+        self.root.after(42, self._tick)
         self.root.mainloop()
         self.stop_event.set()
 
