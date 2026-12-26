@@ -2010,7 +2010,7 @@ def api_laptop_status():
 
 @app.post("/api/wake_command")
 def api_wake_command(req: ChatRequest):
-    """Execute a command woken by the background hotkey ('Arise ...') and save it to conversation history."""
+    """Execute a command woken by the Orb or hotkey ('Arise ...') ultra-fast without auto-opening UI."""
     text = (req.message or "").strip()
     if not text:
         return JSONResponse({"error": "Empty command"}, status_code=400)
@@ -2021,6 +2021,18 @@ def api_wake_command(req: ChatRequest):
     cid = conv["id"]
 
     t0 = time.time()
+    fast_hit = _try_fast_command(text, cfg)
+    if fast_hit is not None:
+        _, tool_name, args_obj, res_obj, fast_answer = fast_hit
+        tools_log = [{"name": tool_name, "args": args_obj, "status": res_obj.get("status", "ok") if isinstance(res_obj, dict) else "ok", "result": res_obj}]
+        asst_msg = {
+            "role": "assistant", "content": fast_answer, "provider": "fast-local", "model": "",
+            "elapsed_s": round(time.time() - t0, 2), "tools": tools_log,
+            "created_at": datetime.datetime.now().strftime("%H:%M"),
+        }
+        _append_conv_exchange(cid, {"role": "user", "content": text, "created_at": datetime.datetime.now().strftime("%H:%M")}, asst_msg)
+        return {"conversation_id": cid, "answer": fast_answer, "provider": "fast-local", "pending_order": None}
+
     with _agent_lock:
         _sync_main_turns(conv)
         if trade_tool.has_pending():
@@ -2028,7 +2040,7 @@ def api_wake_command(req: ChatRequest):
         if system_tool.has_pending():
             system_tool.cancel_pending()
         try:
-            answer, provider = main.handle(text)
+            answer, provider = main.handle(text, live=True)
         except RuntimeError as e:
             return JSONResponse({"error": str(e)}, status_code=503)
         ctx = main.last_context

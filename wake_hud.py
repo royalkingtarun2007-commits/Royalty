@@ -1,24 +1,47 @@
 """
-wake_hud.py — Ultra-Fast 60 FPS Obsidian & Gold Wake HUD for ROYALTY.
+wake_hud.py — Always-Live Floating Obsidian & Molten Gold Sphere HUD for ROYALTY.
 
-Triggered instantly when the user types "qwertyuiop" anywhere on Windows.
-Opens immediately at full obsidian opacity (never stuck semi-transparent),
-renders smooth pre-baked anti-aliased glow orbs, fluid bezier/spline audio
-ribbons, rotating champagne orbital arcs, and bokeh dust at 60 FPS.
+Design & Behavior:
+  - Pure circular 3D-shaded Obsidian Glass Sphere with Molten Gold & Amber Aurora Core
+    floating cleanly over the desktop (transparent exterior via Win32 color key).
+  - Always live & lightweight: stays in quiet Standby on desktop (waiting for "Arise",
+    left-click, "qwertyuiop", or Ctrl+Alt+Space / Ctrl+Shift+R) and launches instantly
+    in <10ms over UDP 127.0.0.1:8009 without cold-starting Python.
+  - Continuous multi-turn Live voice loop right inside the Sphere: executes desktop,
+    WhatsApp, Gmail, outreach, and system tasks via /api/wake_command and speaks aloud.
+  - Opens the main ROYALTY browser/app interface ONLY when explicitly commanded
+    ("open main interface", "open royalty", "open dashboard", or double-click).
 """
+
+from __future__ import annotations
 
 import ctypes
 import io
 import json
 import math
+import os
 import queue
-import random
 import re
+import socket
 import sys
 import threading
 import time
 import tkinter as tk
 import wave
+import webbrowser
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+PORT = int(os.environ.get("ROYALTY_PORT", "8000"))
+BASE_URL = f"http://127.0.0.1:{PORT}"
+ORB_UDP_PORT = int(os.environ.get("ROYALTY_ORB_PORT", "8009"))
+SVC_UDP_PORT = int(os.environ.get("ROYALTY_SVC_PORT", "8010"))
+ORB_POS_FILE = os.path.join(BASE_DIR, "orb_state.json")
+
+TRANSP_HEX = "#010203"
+TRANSP_RGB = (1, 2, 3)
 
 WAKE_PROMPT = "Arise. Hey Arise. Arise, open VS Code. Arise, check my mail. All rise."
 _ARISE_TOKEN = r"(?:(?:all|a|i)\s+r[iy][sz]e|are\s+eyes|arr?ise|arice|aryse|arize|arais|urise|erise|orise|arrive[sd]?|rize)"
@@ -32,9 +55,19 @@ _STANDALONE_RISE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+_OPEN_UI_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:open|show|launch|bring\s+up|display)\s+(?:the\s+)?(?:main\s+)?(?:royalty\s+)?(?:main\s+interface|web\s+interface|interface|dashboard|full\s*screen|main\s+window|royalty(?:\s+(?:ui|app|window|interface|dashboard))?)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+
+_SLEEP_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:go\s+to\s+sleep|sleep(?:\s+now)?|stand\s*by|goodbye|bye(?:\s+royalty)?|stop\s+live|end\s+live|close\s+orb|dismiss|that'?s\s+all(?:\s+for\s+now)?)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+
 
 def parse_wake_phrase(text: str) -> tuple[bool, str]:
-    """Check whether transcript contains wake word 'Arise' (including close ASR variants) and return (awoken, command)."""
+    """Check whether transcript contains wake word 'Arise' and return (awoken, command)."""
     cleaned = (text or "").strip()
     if not cleaned:
         return False, ""
@@ -50,8 +83,18 @@ def parse_wake_phrase(text: str) -> tuple[bool, str]:
     return False, ""
 
 
+def parse_open_ui_phrase(text: str) -> bool:
+    """Return True only when user explicitly commands opening the main ROYALTY UI/dashboard."""
+    return bool(_OPEN_UI_RE.match((text or "").strip()))
+
+
+def parse_sleep_phrase(text: str) -> bool:
+    """Return True when user tells the active Orb to return to quiet Standby."""
+    return bool(_SLEEP_RE.match((text or "").strip()))
+
+
 def _highpass_i16_chunk(arr_i16, state: list[float], sample_rate: int = 16000, cutoff_hz: float = 85.0):
-    """Apply a continuous 1st-order high-pass filter cleanly across chunks to reject <85Hz fan/desk rumble."""
+    """Apply continuous 1st-order high-pass filter across chunks to reject <85Hz fan rumble."""
     import numpy as np
 
     if len(arr_i16) == 0:
@@ -69,35 +112,140 @@ def _highpass_i16_chunk(arr_i16, state: list[float], sample_rate: int = 16000, c
     return y
 
 
-def play_chime():
-    """Play a soft celestial chime asynchronously without blocking HUD render."""
+def play_chime(kind: str = "wake"):
+    """Play a soft subtle chime asynchronously without blocking UI render."""
     def _beep():
         try:
             import winsound
 
-            winsound.Beep(740, 45)
-            winsound.Beep(1046, 65)
+            if kind == "wake":
+                winsound.Beep(784, 38)
+                winsound.Beep(1046, 55)
+            else:
+                winsound.Beep(620, 38)
         except Exception:
             pass
 
     threading.Thread(target=_beep, daemon=True).start()
 
 
-def _apply_win11_round_corners(root):
-    """Enable native Windows 11 DWM rounded corners on the borderless HUD."""
+def _send_svc_signal(msg: str):
+    """Notify persistent royalty_service.py over localhost UDP (<1ms), falling back cleanly."""
     try:
-        root.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
-        pref = ctypes.c_int(2)  # DWMWCP_ROUND
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            ctypes.c_void_p(hwnd), 33, ctypes.byref(pref), ctypes.sizeof(pref)
-        )
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.3)
+        sock.sendto(msg.encode("utf-8"), ("127.0.0.1", SVC_UDP_PORT))
+        sock.close()
+        return True
     except Exception:
-        pass
+        return False
+
+
+def notify_orb_signal(msg: str) -> bool:
+    """Send a control command ('WAKE', 'SHOW', 'HIDE', 'QUIT') to the running Orb daemon."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.25)
+        sock.sendto(msg.encode("utf-8"), ("127.0.0.1", ORB_UDP_PORT))
+        sock.close()
+        return True
+    except Exception:
+        return False
+
+
+def _render_sphere_rgba(size: int, state: str, frame_idx: int, total_frames: int):
+    """Render one crisp 3D-shaded Dark Obsidian Glass + Molten Gold Aurora Sphere frame."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFilter
+
+    ang = (frame_idx / float(max(1, total_frames))) * math.tau
+    ss = size * 2
+    cy, cx = np.ogrid[0:ss, 0:ss]
+    half = ss * 0.5
+    rad = ss * 0.44  # Leaves clean breathing margin for soft outer rim
+    nx = (cx - half) / rad
+    ny = (cy - half) / rad
+    r2 = nx * nx + ny * ny
+    r = np.sqrt(np.maximum(0.0, r2))
+
+    # Base obsidian glass gradient (pitch obsidian top -> subtle slate bottom edge)
+    bg_r = np.full((ss, ss), 4.0, dtype=np.float32) + 5.0 * np.clip(r2, 0.0, 1.0)
+    bg_g = np.full((ss, ss), 6.0, dtype=np.float32) + 6.0 * np.clip(r2, 0.0, 1.0)
+    bg_b = np.full((ss, ss), 11.0, dtype=np.float32) + 10.0 * np.clip(r2, 0.0, 1.0)
+
+    # State-tuned soft diffuse internal aurora (silky lower-hemisphere glow, zero harsh outline)
+    if state == "standby":
+        c1x, c1y = -0.16 + 0.14 * math.cos(ang), 0.50 + 0.08 * math.sin(ang)
+        c2x, c2y = 0.24 - 0.12 * math.sin(ang), 0.40 + 0.10 * math.cos(ang)
+        col1 = (224.0, 162.0, 52.0, 0.78)   # Molten Gold
+        col2 = (168.0, 92.0, 26.0, 0.58)    # Warm Bronze
+        rim_rgb = (188, 146, 62)
+        rim_boost = 0.09 + 0.04 * math.sin(ang)
+    elif state == "listening":
+        c1x, c1y = 0.22 * math.cos(ang), 0.36 + 0.14 * math.sin(ang)
+        c2x, c2y = -0.24 * math.sin(ang * 2), 0.46 - 0.12 * math.cos(ang)
+        col1 = (250.0, 206.0, 96.0, 0.92)   # Radiant Champagne Gold
+        col2 = (218.0, 128.0, 34.0, 0.74)   # Solar Amber
+        rim_rgb = (242, 198, 102)
+        rim_boost = 0.24
+    elif state == "busy":
+        c1x, c1y = 0.30 * math.cos(ang * 2), 0.30 * math.sin(ang * 2)
+        c2x, c2y = -0.30 * math.cos(ang * 2), -0.08 * math.sin(ang * 2) + 0.22
+        col1 = (244.0, 192.0, 82.0, 0.88)   # Liquid Gold Vortex
+        col2 = (156.0, 94.0, 212.0, 0.60)   # Cosmic Violet-Gold Accent
+        rim_rgb = (224, 178, 96)
+        rim_boost = 0.24
+    else:  # speaking
+        pulse = 0.5 + 0.5 * math.sin(ang * 2)
+        c1x, c1y = 0.16 * math.sin(ang), 0.38 + 0.08 * math.cos(ang)
+        c2x, c2y = -0.18 * math.cos(ang), 0.28 - 0.08 * math.sin(ang)
+        col1 = (252.0, 218.0, 126.0, 0.88 + 0.16 * pulse)
+        col2 = (88.0, 204.0, 158.0, 0.54)   # Champagne Gold + Biolume Emerald
+        rim_rgb = (240, 210, 118)
+        rim_boost = 0.22 + 0.08 * pulse
+
+    g1 = np.exp(-(((nx - c1x) ** 2 + (ny - c1y) ** 2) * 2.3)) * col1[3]
+    g2 = np.exp(-(((nx - c2x) ** 2 + (ny - c2y) ** 2) * 2.0)) * col2[3]
+
+    # Subtle curved upper dome glass highlight + silky edge falloff
+    spec = np.exp(-(((nx + 0.10) ** 2) * 2.0 + ((ny + 0.62) ** 2) * 14.0)) * 0.13
+    rim = np.exp(-(((r - 0.94) ** 2) * 240.0)) * rim_boost
+
+    out_r = np.clip(bg_r + g1 * col1[0] + g2 * col2[0] + spec * 255.0 + rim * rim_rgb[0], 4, 255)
+    out_g = np.clip(bg_g + g1 * col1[1] + g2 * col2[1] + spec * 248.0 + rim * rim_rgb[1], 4, 255)
+    out_b = np.clip(bg_b + g1 * col1[2] + g2 * col2[2] + spec * 224.0 + rim * rim_rgb[2], 5, 255)
+
+    rgb = np.stack([out_r, out_g, out_b], axis=2).astype(np.uint8)
+    im = Image.fromarray(rgb, mode="RGB").resize((size, size), Image.Resampling.LANCZOS)
+    arr = np.array(im, dtype=np.uint8)
+    sy, sx = np.ogrid[0:size, 0:size]
+    shalf = size * 0.5
+    srad = size * 0.438
+    sr = np.sqrt(((sx - shalf) / srad) ** 2 + ((sy - shalf) / srad) ** 2)
+    ext = sr > 1.00
+    arr[ext] = TRANSP_RGB
+    coll = (~ext) & (arr[..., 0] == 1) & (arr[..., 1] == 2) & (arr[..., 2] == 3)
+    arr[coll] = (4, 6, 11)
+    return Image.fromarray(arr, mode="RGB")
+
+
+def _build_orb_sprite_bank(size: int = 128) -> dict[str, list]:
+    """Pre-bake 12-frame smooth plasma loops for every orb state once at startup."""
+    from PIL import ImageTk
+
+    bank = {}
+    for st_name in ("standby", "listening", "busy", "speaking"):
+        frames = []
+        n_frames = 12
+        for i in range(n_frames):
+            pil_im = _render_sphere_rgba(size, st_name, i, n_frames)
+            frames.append(ImageTk.PhotoImage(pil_im))
+        bank[st_name] = frames
+    return bank
 
 
 def _build_glow_orb(size: int, rgb: tuple[int, int, int]):
-    """Pre-bake a smooth anti-aliased radial glow sprite (loaded lazily once at startup)."""
+    """Kept for backward compatibility with headless visual tests."""
     from PIL import Image, ImageDraw, ImageFilter
 
     im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -113,432 +261,553 @@ def _build_glow_orb(size: int, rgb: tuple[int, int, int]):
     return im.filter(ImageFilter.GaussianBlur(radius=max(2, size // 10)))
 
 
-def _build_core_emblem_sprite(size: int = 128):
-    """Pre-bake a crisp 2x supersampled glowing 4-point celestial star sprite."""
-    from PIL import Image, ImageDraw, ImageFilter, ImageTk
+def _prewarm_orb_audio():
+    """Pre-cache quick spoken confirmations into voice cache so Orb replies instantaneously."""
+    try:
+        import voice
 
-    ss = size * 2
-    im = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
-    dr = ImageDraw.Draw(im)
-    cx = cy = ss * 0.5
-    for rad, a in ((ss * 0.42, 34), (ss * 0.28, 72)):
-        dr.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=(223, 185, 110, a))
-    im = im.filter(ImageFilter.GaussianBlur(radius=14))
-    dr2 = ImageDraw.Draw(im)
-    # Concentric chamfered luxury emblem + sharp 4-point star
-    s = ss * 0.19
-    m = s * 0.21
-    star = [
-        (cx, cy - s), (cx + m, cy - m), (cx + s, cy), (cx + m, cy + m),
-        (cx, cy + s), (cx - m, cy + m), (cx - s, cy), (cx - m, cy - m),
-    ]
-    dr2.polygon(star, fill=(255, 242, 206, 255))
-    down = im.resize((size, size), Image.Resampling.LANCZOS)
-    return ImageTk.PhotoImage(down)
+        voice._stt_session()
+        vname = getattr(voice, "EDGE_VOICE", "en-US-BrianNeural")
+        rate = getattr(voice, "EDGE_RATE", "+4%")
+        for phrase in ("At your command.", "Standing by.", "Opening the main ROYALTY interface."):
+            key = (vname, rate, phrase)
+            with voice._GREET_LOCK:
+                has_it = key in voice._GREET_CACHE
+            if not has_it:
+                data = voice.synthesize_edge_sync(phrase, vname, rate)
+                if data:
+                    with voice._GREET_LOCK:
+                        voice._GREET_CACHE[key] = data
+    except Exception:
+        pass
 
 
-def _build_halo_backdrop(w: int, h: int):
-    """Pre-bake the warm champagne radial glow onto solid #070910 obsidian backdrop."""
-    from PIL import Image, ImageTk
+def _speak_fast_cached(phrase: str):
+    """Speak pre-cached short phrase cleanly, falling back to voice.speak if uncached."""
+    try:
+        import voice
 
-    bg = Image.new("RGBA", (w, h), (7, 9, 16, 255))
-    halo = _build_glow_orb(min(w, h) + 80, (223, 185, 110))
-    bg.alpha_composite(halo, ((w - halo.width) // 2, (h - halo.height) // 2))
-    return ImageTk.PhotoImage(bg)
+        vname = getattr(voice, "EDGE_VOICE", "en-US-BrianNeural")
+        rate = getattr(voice, "EDGE_RATE", "+4%")
+        key = (vname, rate, phrase)
+        with voice._GREET_LOCK:
+            cached = voice._GREET_CACHE.get(key)
+        if cached and hasattr(voice, "_play_mp3_bytes"):
+            voice._play_mp3_bytes(cached)
+            return
+        voice.speak(phrase, smart_rewrite=False)
+    except Exception:
+        pass
 
 
-class WakeHUD:
-    """Solid Obsidian & Champagne-Gold Wake HUD running cleanly at 60 FPS."""
+class RoyaltyOrbHUD:
+    """Always-Live Floating Circular Obsidian & Molten Gold Sphere HUD."""
 
-    W_DISP, H_DISP = 472, 146
+    ORB_SIZE = 132
 
     def __init__(self):
-        self.result = {"awoken": False, "command": ""}
-        self.stop_event = threading.Event()
         self.events: queue.Queue = queue.Queue()
-        self.phase = 0.0
-        self.target_level = 0.0
-        self.smooth_level = 0.0
-        self.confirmed = False
-        self.confirm_anim = 0.0
-        self.closing = False
-        self._last_heard = ""
-        self._sprites_ready = False
-        self._bg_photo = None
-        self._star_photo = None
-        self._spark_photos = []
+        self.stop_event = threading.Event()
+        self.speaking_ev = threading.Event()
+        self.wake_trigger_ev = threading.Event()
+        self.active_mode = False
+        self.passive_arise = True
+        self.orb_visible = True
+        self.orb_state = "standby"  # standby | listening | busy | speaking
+        self.frame_idx = 0
+        self.tick_acc = 0
+        self.audio_level = 0.0
+        self.active_until = 0.0
+        self._pending_cmd = ""
+        self._caption_hide_at = 0.0
+        self._drag_origin = None
+        self._drag_moved = False
 
         self.root = tk.Tk()
-        self.root.title("ROYALTY — Say Arise")
+        self.root.title("ROYALTY Orb")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        # Always solid high opacity immediately — never get stuck semi-transparent!
         try:
-            self.root.attributes("-alpha", 0.98)
+            self.root.attributes("-transparentcolor", TRANSP_HEX)
         except Exception:
             pass
-        self.root.configure(bg="#B8934A")  # Refined metallic gold hairline border
+        self.root.configure(bg=TRANSP_HEX)
 
-        w, h = 514, 326
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        x = max(0, (sw - w) // 2)
-        y = max(0, (sh - h) // 2 - 28)
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
-
-        self.frame = tk.Frame(self.root, bg="#070910")
-        self.frame.pack(fill="both", expand=True, padx=1, pady=1)
-
-        self.header = tk.Label(
-            self.frame,
-            text="R  O  Y  A  L  T  Y",
-            fg="#E4C178",
-            bg="#070910",
-            font=("Georgia", 10, "bold"),
-        )
-        self.header.pack(pady=(16, 2))
+        x, y = self._load_pos(sw, sh)
+        self.root.geometry(f"{self.ORB_SIZE}x{self.ORB_SIZE}+{x}+{y}")
 
         self.canvas = tk.Canvas(
-            self.frame, width=self.W_DISP, height=self.H_DISP, bg="#070910", highlightthickness=0
+            self.root, width=self.ORB_SIZE, height=self.ORB_SIZE, bg=TRANSP_HEX, highlightthickness=0, cursor="hand2"
         )
         self.canvas.pack()
 
-        self.title_lbl = tk.Label(
-            self.frame,
-            text='Say "Arise"',
-            fg="#F8F3E8",
-            bg="#070910",
-            font=("Georgia", 21),
+        self._sprites = _build_orb_sprite_bank(self.ORB_SIZE)
+        self._img_item = self.canvas.create_image(
+            self.ORB_SIZE // 2, self.ORB_SIZE // 2, image=self._sprites["standby"][0]
         )
-        self.title_lbl.pack(pady=(2, 2))
 
-        self.sub_lbl = tk.Label(
-            self.frame,
-            text="Listening quietly — speak 'Arise' or 'Arise + command'",
-            fg="#959EB4",
-            bg="#070910",
-            font=("Segoe UI", 9),
-        )
-        self.sub_lbl.pack(pady=(0, 10))
-
-        btn_row = tk.Frame(self.frame, bg="#070910")
-        btn_row.pack(pady=(0, 16))
-
-        self.awaken_btn = tk.Button(
-            btn_row,
-            text="Awaken Now",
-            command=self._manual_awaken,
-            bg="#171B26",
-            fg="#F6D58E",
-            activebackground="#272D40",
-            activeforeground="#FFF7DE",
-            relief="flat",
-            bd=0,
-            padx=20,
-            pady=6,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        )
-        self.awaken_btn.pack(side="left", padx=6)
-
-        self.cancel_btn = tk.Button(
-            btn_row,
-            text="Dismiss (Esc)",
-            command=self._cancel,
-            bg="#0E1119",
-            fg="#8D96AA",
-            activebackground="#191D2A",
-            activeforeground="#E0E5F0",
-            relief="flat",
-            bd=0,
-            padx=16,
-            pady=6,
-            font=("Segoe UI", 9),
-            cursor="hand2",
-        )
-        self.cancel_btn.pack(side="left", padx=6)
-
-        _apply_win11_round_corners(self.root)
-        self._init_canvas_items()
-
-        self.root.bind("<Escape>", lambda _e: self._cancel())
-        self.root.bind("<Return>", lambda _e: self._manual_awaken())
-        self.root.update_idletasks()
-        self.root.lift()
-        self.root.focus_force()
-
-    def _init_canvas_items(self):
-        cx, cy = self.W_DISP * 0.5, self.H_DISP * 0.5
+        # Compact floating pill shown briefly ONLY during active turns / hover (hidden in quiet Standby)
+        self.pill_win = tk.Toplevel(self.root)
+        self.pill_win.overrideredirect(True)
+        self.pill_win.attributes("-topmost", True)
         try:
-            self._bg_photo = _build_halo_backdrop(self.W_DISP, self.H_DISP)
-            self._star_photo = _build_core_emblem_sprite(92)
-            self.canvas.create_image(0, 0, anchor="nw", image=self._bg_photo)
+            self.pill_win.attributes("-alpha", 0.94)
+        except Exception:
+            pass
+        self.pill_win.configure(bg="#A88642")
+        self._pill_lbl = tk.Label(
+            self.pill_win, text="", bg="#070910", fg="#F5E7C4",
+            font=("Segoe UI", 9, "bold"), padx=11, pady=5, wraplength=260,
+        )
+        self._pill_lbl.pack(padx=1, pady=1)
+        self.pill_win.withdraw()
+
+        # Right-click Obsidian context menu
+        self.menu = tk.Menu(self.root, tearoff=0, bg="#0B0E18", fg="#F2E7CC", activebackground="#1E2438", activeforeground="#FFD87D", bd=0)
+        self.menu.add_command(label="Activate Live Chat ('Arise')", command=self.trigger_active_wake)
+        self.menu.add_command(label="Open Main ROYALTY Interface", command=self._open_main_ui)
+        self.menu.add_separator()
+        self.menu.add_command(label="Toggle Hands-Free 'Arise' Wake", command=self._toggle_passive)
+        self.menu.add_command(label="Go to Quiet Standby", command=self._enter_standby)
+        self.menu.add_command(label="Hide Orb (Summon via qwertyuiop)", command=self._hide_orb)
+        self.menu.add_separator()
+        self.menu.add_command(label="Quit ROYALTY", command=self._quit_all)
+
+        # Bind mouse & keyboard gestures cleanly
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Double-Button-1>", lambda _e: self._open_main_ui())
+        self.canvas.bind("<Button-3>", self._on_right_click)
+        self.canvas.bind("<Enter>", lambda _e: self._show_caption("ROYALTY · Click or say 'Arise'", 2.0) if not self.active_mode else None)
+        self.root.bind("<Escape>", lambda _e: self._enter_standby())
+
+    def _load_pos(self, sw: int, sh: int) -> tuple[int, int]:
+        default_x = max(20, sw - self.ORB_SIZE - 42)
+        default_y = max(20, sh - self.ORB_SIZE - 78)
+        try:
+            if os.path.isfile(ORB_POS_FILE):
+                with open(ORB_POS_FILE, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                x = max(8, min(sw - self.ORB_SIZE - 8, int(d.get("x", default_x))))
+                y = max(8, min(sh - self.ORB_SIZE - 40, int(d.get("y", default_y))))
+                return x, y
+        except Exception:
+            pass
+        return default_x, default_y
+
+    def _save_pos(self):
+        try:
+            with open(ORB_POS_FILE, "w", encoding="utf-8") as f:
+                json.dump({"x": self.root.winfo_x(), "y": self.root.winfo_y()}, f)
         except Exception:
             pass
 
-        # Pre-create reusable vector items (smooth spline waves, concentric rings, star & sparks)
-        self._wave_b = self.canvas.create_line(0, cy, self.W_DISP, cy, fill="#7E6129", width=1.6, smooth=True)
-        self._wave_a = self.canvas.create_line(0, cy, self.W_DISP, cy, fill="#DFB96E", width=2.2, smooth=True)
-        self._ring_outer = self.canvas.create_oval(cx - 44, cy - 44, cx + 44, cy + 44, outline="#5A4722", width=1.4)
-        self._arc_a = self.canvas.create_arc(cx - 44, cy - 44, cx + 44, cy + 44, start=0, extent=108, style="arc", outline="#F0CD83", width=2.4)
-        self._arc_b = self.canvas.create_arc(cx - 44, cy - 44, cx + 44, cy + 44, start=180, extent=108, style="arc", outline="#B58B3B", width=2.0)
-        self._ring_inner = self.canvas.create_oval(cx - 28, cy - 28, cx + 28, cy + 28, fill="#090B14", outline="#9D7A39", width=1.8)
-        if self._star_photo:
-            self._star_item = self.canvas.create_image(cx, cy, image=self._star_photo)
-        else:
-            self._star_item = self.canvas.create_oval(cx - 6, cy - 6, cx + 6, cy + 6, fill="#F6D58E", outline="")
+    def _on_press(self, ev):
+        self._drag_origin = (ev.x_root, ev.y_root, self.root.winfo_x(), self.root.winfo_y())
+        self._drag_moved = False
 
-        rng = random.Random(77)
-        self._particles = []
-        for i in range(28):
-            col = rng.choice(("#FCEAB9", "#DFB96E", "#CFA14D", "#FFF2CE"))
-            r = rng.choice((1.4, 1.8, 2.2, 2.7))
-            item = self.canvas.create_oval(cx - r, cy - r, cx + r, cy + r, fill=col, outline="")
-            self._particles.append({
-                "item": item,
-                "ang": rng.uniform(0, math.tau),
-                "rad": rng.uniform(28, 96),
-                "spd": rng.uniform(0.35, 1.05) * (1 if i % 2 == 0 else -1),
-                "r": r,
-                "phase": rng.uniform(0, math.tau),
-                "drift": rng.uniform(0.88, 1.32),
-            })
-
-    def _begin_close(self, delay_ms: int = 120):
-        if self.closing:
+    def _on_drag(self, ev):
+        if not self._drag_origin:
             return
-        self.closing = True
-        self.stop_event.set()
+        dx = ev.x_root - self._drag_origin[0]
+        dy = ev.y_root - self._drag_origin[1]
+        if abs(dx) > 4 or abs(dy) > 4:
+            self._drag_moved = True
+        nx = self._drag_origin[2] + dx
+        ny = self._drag_origin[3] + dy
+        self.root.geometry(f"+{nx}+{ny}")
+        self._reposition_pill()
+
+    def _on_release(self, _ev):
+        if self._drag_moved:
+            self._save_pos()
+            self._drag_origin = None
+            return
+        self._drag_origin = None
+        if self.active_mode:
+            if self.orb_state == "speaking":
+                try:
+                    import voice
+                    voice.stop_speaking()
+                except Exception:
+                    pass
+            else:
+                self._enter_standby()
+        else:
+            self.trigger_active_wake()
+
+    def _on_right_click(self, ev):
         try:
-            ctypes.windll.user32.AllowSetForegroundWindow(-1)
-        except Exception:
-            pass
-        self.root.after(delay_ms, self._close)
+            self.menu.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            self.menu.grab_release()
 
-    def _manual_awaken(self):
-        self.confirmed = True
-        self.result = {"awoken": True, "command": ""}
-        self.title_lbl.config(text="Arise Confirmed", fg="#F6D58E")
-        self.sub_lbl.config(text="Awakening ROYALTY full screen...", fg="#9BE5C2")
-        self._begin_close(140)
+    def _reposition_pill(self):
+        if not self.pill_win.winfo_viewable():
+            return
+        self.pill_win.update_idletasks()
+        pw = self.pill_win.winfo_reqwidth()
+        ph = self.pill_win.winfo_reqheight()
+        ox = self.root.winfo_x() + (self.ORB_SIZE - pw) // 2
+        oy = self.root.winfo_y() - ph - 8
+        sw = self.root.winfo_screenwidth()
+        ox = max(10, min(sw - pw - 10, ox))
+        if oy < 10:
+            oy = self.root.winfo_y() + self.ORB_SIZE + 8
+        self.pill_win.geometry(f"+{ox}+{oy}")
 
-    def _cancel(self):
-        self.result = {"awoken": False, "command": ""}
-        self._begin_close(10)
+    def _show_caption(self, text: str, duration_s: float = 3.2):
+        if not text or not self.orb_visible:
+            self.pill_win.withdraw()
+            return
+        self._pill_lbl.config(text=text[:90])
+        self.pill_win.deiconify()
+        self._reposition_pill()
+        self._caption_hide_at = (time.monotonic() + duration_s) if duration_s > 0 else 0.0
 
-    def _close(self):
+    def trigger_active_wake(self, pre_cmd: str = ""):
+        """Instantly awaken the floating Orb into Active Live conversation without opening main UI."""
+        self.events.put(("wake_now", pre_cmd))
+
+    def _enter_standby(self):
+        self.active_mode = False
+        self.orb_state = "standby"
+        self.pill_win.withdraw()
+
+    def _toggle_passive(self):
+        self.passive_arise = not self.passive_arise
+        self._show_caption(f"Hands-free 'Arise' {'ON' if self.passive_arise else 'OFF'}", 2.2)
+
+    def _hide_orb(self):
+        self.orb_visible = False
+        self.active_mode = False
+        self.orb_state = "standby"
+        self.pill_win.withdraw()
+        self.root.withdraw()
+
+    def _show_orb(self):
+        self.orb_visible = True
+        self.root.deiconify()
+        self.root.lift()
+
+    def _open_main_ui(self):
+        self._show_caption("Opening main ROYALTY interface...", 2.2)
+        if not _send_svc_signal("OPEN_UI"):
+            webbrowser.open(BASE_URL)
+        self._enter_standby()
+
+    def _quit_all(self):
+        self.stop_event.set()
+        _send_svc_signal("QUIT")
         try:
             self.root.destroy()
         except Exception:
             pass
 
-    def _draw_scene(self):
-        w, h = self.W_DISP, self.H_DISP
-        cx, cy = w * 0.5, h * 0.5
-        self.smooth_level += (self.target_level - self.smooth_level) * 0.28
-        lvl = self.smooth_level
-        if self.confirmed:
-            self.confirm_anim = min(1.0, self.confirm_anim + 0.14)
+    def _udp_listener(self):
+        """Listen on 127.0.0.1:8009 for sub-10ms WAKE / SHOW / HIDE signals from hotkey hook."""
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", ORB_UDP_PORT))
+            sock.settimeout(0.5)
+        except Exception as exc:
+            print(f"[ROYALTY Orb UDP warn] {exc}", flush=True)
+            return
 
-        amp = (5.5 + lvl * 26.0) * (1.0 - self.confirm_anim * 0.35)
-        pts_a, pts_b = [], []
-        for ix in range(20, w - 16, 12):
-            nx = (ix - cx) / (w * 0.46)
-            env = max(0.0, (1.0 - nx * nx) ** 1.35)
-            pts_a.extend((ix, cy + math.sin(ix * 0.03 - self.phase * 2.8) * amp * env))
-            pts_b.extend((ix, cy + math.cos(ix * 0.026 + self.phase * 2.1) * (amp * 0.65) * env))
-        self.canvas.coords(self._wave_b, *pts_b)
-        self.canvas.coords(self._wave_a, *pts_a)
+        while not self.stop_event.is_set():
+            try:
+                data, _ = sock.recvfrom(1024)
+                msg = data.decode("utf-8", errors="ignore").strip().upper()
+                if msg == "WAKE":
+                    self.events.put(("wake_now", ""))
+                elif msg == "SHOW":
+                    self.events.put(("show", ""))
+                elif msg == "HIDE":
+                    self.events.put(("hide", ""))
+                elif msg == "TOGGLE_SHOW":
+                    self.events.put(("toggle_show", ""))
+                elif msg == "QUIT":
+                    self.events.put(("quit", ""))
+                    break
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+        try:
+            sock.close()
+        except Exception:
+            pass
 
-        breathe = math.sin(self.phase * 2.0) * 1.8
-        ro = 44.0 + lvl * 10.0 + breathe + self.confirm_anim * 12.0
-        ri = 28.0 + lvl * 5.5 - self.confirm_anim * 2.5
-        deg = (self.phase * 52.0) % 360.0
+    def _speak_with_orb(self, text: str, cached_only: bool = False):
+        self.speaking_ev.set()
+        self.events.put(("state", "speaking"))
+        self.events.put(("caption", (text[:86], 0.0)))
+        try:
+            if cached_only:
+                _speak_fast_cached(text)
+            else:
+                import voice
+                voice.speak(text, smart_rewrite=False)
+        except Exception:
+            pass
+        finally:
+            time.sleep(0.24)  # brief reverb tail guard before re-opening mic
+            self.speaking_ev.clear()
+            if self.active_mode and not self.stop_event.is_set():
+                self.events.put(("state", "listening"))
 
-        self.canvas.coords(self._ring_outer, cx - ro, cy - ro, cx + ro, cy + ro)
-        self.canvas.coords(self._arc_a, cx - ro, cy - ro, cx + ro, cy + ro)
-        self.canvas.coords(self._arc_b, cx - ro, cy - ro, cx + ro, cy + ro)
-        self.canvas.itemconfig(self._arc_a, start=deg)
-        self.canvas.itemconfig(self._arc_b, start=deg + 180.0)
+    def _execute_command_async(self, cmd_text: str):
+        """Run spoken command directly via /api/wake_command (no main UI opened unless requested)."""
+        clean = (cmd_text or "").strip()
+        if not clean:
+            return
+        if parse_sleep_phrase(clean):
+            self._speak_with_orb("Standing by.", cached_only=True)
+            self.events.put(("standby", ""))
+            return
+        if parse_open_ui_phrase(clean):
+            self._speak_with_orb("Opening the main ROYALTY interface.", cached_only=True)
+            self.events.put(("open_ui", ""))
+            return
 
-        self.canvas.coords(self._ring_inner, cx - ri, cy - ri, cx + ri, cy + ri)
-        self.canvas.itemconfig(
-            self._ring_inner,
-            outline="#F6D58E" if (lvl > 0.14 or self.confirmed) else "#A47F3B",
-        )
+        self.events.put(("state", "busy"))
+        self.events.put(("caption", (f"Working: {clean[:54]}...", 0.0)))
+        try:
+            import requests
 
-        for pt in self._particles:
-            ang = pt["ang"] + self.phase * pt["spd"] * (1.0 + lvl * 0.9)
-            rad = pt["rad"] * (1.0 - self.confirm_anim * 0.4) * (0.94 + 0.07 * math.sin(self.phase * 1.5 + pt["phase"]))
-            px = cx + math.cos(ang) * rad * 1.45 * pt["drift"]
-            py = cy + math.sin(ang) * rad * 0.60
-            r = pt["r"] * (0.85 + 0.25 * math.sin(self.phase * 3.0 + pt["phase"]))
-            self.canvas.coords(pt["item"], px - r, py - r, px + r, py + r)
+            r = requests.post(
+                f"{BASE_URL}/api/wake_command",
+                json={"message": clean},
+                timeout=60,
+            )
+            data = r.json() if r.ok else {}
+            answer = (data.get("answer") or "").strip() or "Done."
+        except Exception as exc:
+            answer = f"I hit a local connection snag: {str(exc)[:60]}"
 
-    def _tick(self):
-        while not self.events.empty():
-            ev, val = self.events.get_nowait()
-            if ev == "level":
-                self.target_level = float(val)
-            elif ev == "status":
-                self.sub_lbl.config(text=str(val), fg="#9EA8BA")
-            elif ev == "retry":
-                self.sub_lbl.config(text=str(val), fg="#E5B15E")
-            elif ev == "awoken":
-                self.confirmed = True
-                self.target_level = 0.75
-                self.result = {"awoken": True, "command": str(val)}
-                self.title_lbl.config(text="Arise Confirmed", fg="#F6D58E")
-                self.sub_lbl.config(
-                    text="Awakening ROYALTY full screen..." if not val else f'Command: "{val[:46]}"',
-                    fg="#80E8BA",
-                )
-                self._begin_close(180)
-            elif ev == "timeout":
-                self.sub_lbl.config(text="No voice heard. Standing by silently.", fg="#7A8395")
-                self._begin_close(160)
+        self._speak_with_orb(answer, cached_only=False)
+        if self.active_mode and not self.stop_event.is_set():
+            self.active_until = time.monotonic() + 35.0
+            self.events.put(("state", "listening"))
+            self.events.put(("caption", ("Listening... (say 'go to sleep' when done)", 3.5)))
 
-        self.phase += 0.04
-        self._draw_scene()
-        if not self.closing or not self.stop_event.is_set():
-            self.root.after(16, self._tick)
-
-    def _listen_worker(self):
+    def _audio_worker(self):
+        """Single low-CPU 16kHz input stream powering both passive 'Arise' wake & low-latency Active Live."""
         try:
             import numpy as np
             import sounddevice as sd
             import voice
         except Exception as exc:
-            self.events.put(("status", f"Mic unavailable ({exc}) — click Awaken Now"))
+            self.events.put(("caption", (f"Mic offline ({str(exc)[:30]})", 4.0)))
             return
 
-        try:
-            voice._stt_session()
-        except Exception:
-            pass
-
+        _prewarm_orb_audio()
         sample_rate = 16000
         chunk_ms = 60
         chunk_frames = int(sample_rate * chunk_ms / 1000)
+        hp_state = [0.0, 0.0]
+        noise_floor = 65.0
+        cal_count = 0
 
-        for attempt in range(3):
-            if self.stop_event.is_set():
-                return
-            if attempt > 0 and self._last_heard:
-                self.events.put(("retry", f'Heard "{self._last_heard[:24]}" — say "Arise" clearly...'))
-            elif attempt > 0:
-                self.events.put(("retry", "Say 'Arise' clearly..."))
-            self._last_heard = ""
+        pre_chunks = []
+        speech_chunks = []
+        in_speech = False
+        hits = 0
+        quiet = 0
+        last_passive_check = 0.0
 
-            pre_chunks = []
-            chunks = []
-            started = False
-            speech_hits = 0
-            quiet_chunks = 0
-            hp_state = [0.0, 0.0]
-            noise_floor = 65.0
-            cal_samples = 0
-            max_chunks = int(7.5 * 1000 / chunk_ms)
-            wait_chunks = int(5.5 * 1000 / chunk_ms)
-            end_quiet_chunks = 9
-
+        while not self.stop_event.is_set():
             try:
                 with sd.InputStream(
                     samplerate=sample_rate, channels=1, dtype="int16", blocksize=chunk_frames
                 ) as stream:
-                    for idx in range(max_chunks):
-                        if self.stop_event.is_set():
-                            return
+                    while not self.stop_event.is_set():
                         data, _ = stream.read(chunk_frames)
+                        if self.speaking_ev.is_set():
+                            in_speech = False
+                            speech_chunks.clear()
+                            pre_chunks.clear()
+                            hits = 0
+                            quiet = 0
+                            continue
+
+                        if self.active_mode and self.active_until and time.monotonic() > self.active_until:
+                            self.events.put(("standby", ""))
+
+                        # Skip mic transcription work when standby AND passive wake paused
+                        if (not self.active_mode) and (not self.passive_arise):
+                            in_speech = False
+                            speech_chunks.clear()
+                            time.sleep(0.05)
+                            continue
+
                         arr = data.reshape(-1).copy()
                         hp = _highpass_i16_chunk(arr, hp_state, sample_rate=sample_rate)
                         rms = float(np.sqrt(np.mean(hp ** 2)))
-                        self.events.put(("level", min(1.0, max(0.0, (rms - noise_floor * 0.65) / 1100.0))))
+                        self.audio_level = min(1.0, max(0.0, (rms - noise_floor * 0.7) / 1000.0))
 
-                        # Brief baseline calibration clamped low so immediate speech/chime never locks out VAD
-                        if cal_samples < 2:
-                            cal_samples += 1
-                            noise_floor = max(30.0, min(160.0, rms if cal_samples == 1 else (noise_floor * 0.65 + rms * 0.35)))
-                            pre_chunks.append(arr)
-                            if len(pre_chunks) > 6:
-                                pre_chunks.pop(0)
+                        if cal_count < 3:
+                            cal_count += 1
+                            noise_floor = max(32.0, min(150.0, rms if cal_count == 1 else (noise_floor * 0.7 + rms * 0.3)))
                             continue
 
-                        speech_thresh = max(58.0, min(320.0, noise_floor * 1.9))
-                        hold_thresh = speech_thresh * 0.65
+                        # Tighter gate in Standby so background chatter doesn't ping Groq; responsive gate in Active Live
+                        mult = 1.85 if self.active_mode else 2.35
+                        floor_min = 62.0 if self.active_mode else 125.0
+                        thresh = max(floor_min, min(360.0, noise_floor * mult))
+                        hold = thresh * 0.64
 
-                        if not started:
+                        if not in_speech:
                             pre_chunks.append(arr)
-                            if len(pre_chunks) > 6:
+                            if len(pre_chunks) > 5:
                                 pre_chunks.pop(0)
-                            if rms >= speech_thresh * 1.35:
-                                speech_hits += 2
-                            elif rms >= speech_thresh:
-                                speech_hits += 1
+                            if rms >= thresh * 1.35:
+                                hits += 2
+                            elif rms >= thresh:
+                                hits += 1
                             else:
-                                speech_hits = 0
-                                noise_floor = max(30.0, min(160.0, noise_floor * 0.90 + rms * 0.10))
-                            if speech_hits >= 2:
-                                started = True
-                                quiet_chunks = 0
-                                chunks = list(pre_chunks)
+                                hits = 0
+                                noise_floor = max(32.0, min(150.0, noise_floor * 0.92 + rms * 0.08))
+                            if hits >= 2:
+                                in_speech = True
+                                quiet = 0
+                                speech_chunks = list(pre_chunks)
                                 pre_chunks.clear()
-                            if not started and idx >= wait_chunks:
-                                break
+                                if self.active_mode:
+                                    self.active_until = time.monotonic() + 35.0
                         else:
-                            chunks.append(arr)
-                            if rms >= hold_thresh:
-                                quiet_chunks = 0
+                            speech_chunks.append(arr)
+                            if rms >= hold:
+                                quiet = 0
                             else:
-                                quiet_chunks += 1
-                                if quiet_chunks >= end_quiet_chunks:
-                                    break
-            except Exception as exc:
-                self.events.put(("status", f"Mic error ({exc}) — click Awaken Now"))
+                                quiet += 1
+                            max_clip_chunks = int((9.0 if self.active_mode else 2.6) * 1000 / chunk_ms)
+                            end_sil = 6 if self.active_mode else 5  # ~360ms crisp turn end!
+                            if quiet >= end_sil or len(speech_chunks) >= max_clip_chunks:
+                                pcm = np.concatenate(speech_chunks)
+                                speech_chunks.clear()
+                                in_speech = False
+                                hits = 0
+                                quiet = 0
+
+                                now = time.monotonic()
+                                if not self.active_mode and (now - last_passive_check) < 1.3:
+                                    continue
+
+                                buf = io.BytesIO()
+                                with wave.open(buf, "wb") as wf:
+                                    wf.setnchannels(1)
+                                    wf.setsampwidth(2)
+                                    wf.setframerate(sample_rate)
+                                    wf.writeframes(pcm.tobytes())
+                                norm_wav, secs, peak_rms = voice.active_rms_and_normalize_bytes(buf.getvalue(), trim_silence=True)
+                                min_rms = 45.0 if self.active_mode else 115.0
+                                if secs < 0.18 or peak_rms < min_rms:
+                                    continue
+
+                                if not self.active_mode:
+                                    last_passive_check = now
+                                    try:
+                                        txt, _, _ = voice.transcribe_bytes(norm_wav, prompt=WAKE_PROMPT, wake_mode=True)
+                                    except Exception:
+                                        continue
+                                    awoken, cmd = parse_wake_phrase(txt)
+                                    if awoken:
+                                        self.events.put(("wake_now", cmd))
+                                else:
+                                    self.events.put(("state", "busy"))
+                                    self.events.put(("caption", ("Understanding...", 0.0)))
+                                    try:
+                                        txt, _, _ = voice.transcribe_bytes(norm_wav, prompt=voice.HINT, wake_mode=False)
+                                    except Exception:
+                                        txt = ""
+                                    txt = (txt or "").strip()
+                                    if txt:
+                                        self._execute_command_async(txt)
+                                        try:
+                                            avail = getattr(stream, "read_available", 0)
+                                            if avail > 0:
+                                                stream.read(min(avail, sample_rate * 2))
+                                        except Exception:
+                                            pass
+                                    elif self.active_mode:
+                                        self.events.put(("state", "listening"))
+                                        self.events.put(("caption", ("Listening...", 2.5)))
+            except Exception:
+                time.sleep(1.0)
+
+    def _tick(self):
+        while not self.events.empty():
+            ev, val = self.events.get_nowait()
+            if ev == "wake_now":
+                if not self.orb_visible:
+                    self._show_orb()
+                cmd = str(val or "").strip()
+                self.active_mode = True
+                self.active_until = time.monotonic() + 35.0
+                play_chime("wake")
+                if cmd:
+                    threading.Thread(target=self._execute_command_async, args=(cmd,), daemon=True).start()
+                else:
+                    self.orb_state = "listening"
+                    self._show_caption("At your command — Listening...", 3.5)
+                    threading.Thread(target=lambda: self._speak_with_orb("At your command.", cached_only=True), daemon=True).start()
+            elif ev == "standby":
+                self._enter_standby()
+            elif ev == "state":
+                self.orb_state = str(val)
+            elif ev == "caption":
+                txt, dur = val
+                self._show_caption(txt, dur)
+            elif ev == "show":
+                self._show_orb()
+            elif ev == "hide":
+                self._hide_orb()
+            elif ev == "toggle_show":
+                if self.orb_visible:
+                    self._hide_orb()
+                else:
+                    self._show_orb()
+            elif ev == "open_ui":
+                self._open_main_ui()
+            elif ev == "quit":
+                try:
+                    self.root.destroy()
+                except Exception:
+                    pass
                 return
 
-            self.events.put(("level", 0.0))
-            if not started or not chunks:
-                continue
+        if self._caption_hide_at and time.monotonic() >= self._caption_hide_at and self.orb_state == "standby":
+            self._caption_hide_at = 0.0
+            self.pill_win.withdraw()
 
-            pcm = np.concatenate(chunks)
-            raw_buf = io.BytesIO()
-            with wave.open(raw_buf, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(sample_rate)
-                wf.writeframes(pcm.tobytes())
-
-            norm_wav, secs, peak_rms = voice.active_rms_and_normalize_bytes(raw_buf.getvalue(), trim_silence=False)
-            if secs < 0.14 or peak_rms < 42.0:
-                continue
-
-            self.events.put(("status", "Recognizing 'Arise'..."))
-            try:
-                text, _backend, _secs = voice.transcribe_bytes(norm_wav, prompt=WAKE_PROMPT, wake_mode=True)
-            except Exception as exc:
-                self.events.put(("retry", f"Speech retry ({str(exc)[:28]})..."))
-                text = ""
-
-            text = (text or "").strip()
-            self._last_heard = text
-            awoken, command = parse_wake_phrase(text)
-            if awoken:
-                self.stop_event.set()
-                self.events.put(("awoken", command))
-                return
+        if self.orb_visible:
+            # 30fps smooth animation using pre-baked sprites (standby glides slower than active states)
+            stride = 3 if self.orb_state == "standby" else 1
+            self.tick_acc += 1
+            if self.tick_acc >= stride:
+                self.tick_acc = 0
+                frames = self._sprites.get(self.orb_state) or self._sprites["standby"]
+                self.frame_idx = (self.frame_idx + 1) % len(frames)
+                self.canvas.itemconfig(self._img_item, image=frames[self.frame_idx])
 
         if not self.stop_event.is_set():
-            self.stop_event.set()
-            self.events.put(("timeout", ""))
+            self.root.after(33, self._tick)
 
-    def run(self) -> dict:
-        play_chime()
-        threading.Thread(target=self._listen_worker, daemon=True, name="HudListen").start()
-        self.root.after(16, self._tick)
+    def run(self):
+        threading.Thread(target=self._udp_listener, daemon=True, name="OrbUDP").start()
+        threading.Thread(target=self._audio_worker, daemon=True, name="OrbAudio").start()
+        self.root.after(33, self._tick)
         self.root.mainloop()
         self.stop_event.set()
-        return self.result
+
+
+# Alias preserved for any external imports
+WakeHUD = RoyaltyOrbHUD
 
 
 if __name__ == "__main__":
@@ -546,9 +815,15 @@ if __name__ == "__main__":
         assert parse_wake_phrase("Arise") == (True, "")
         assert parse_wake_phrase("Arise open VS Code") == (True, "open VS Code")
         assert parse_wake_phrase("hello world") == (False, "")
-        orb = _build_glow_orb(64, (223, 185, 110))
-        assert orb.size == (64, 64)
+        assert parse_open_ui_phrase("open main interface") is True
+        assert parse_open_ui_phrase("open royalty") is True
+        assert parse_open_ui_phrase("open youtube") is False
+        assert parse_sleep_phrase("go to sleep") is True
+        assert parse_sleep_phrase("check my emails") is False
+        orb = _render_sphere_rgba(128, "standby", 0, 12)
+        assert orb.size == (128, 128)
+        g_orb = _build_glow_orb(64, (223, 185, 110))
+        assert g_orb.size == (64, 64)
         print(json.dumps({"hud_module": "ok"}))
         sys.exit(0)
-    out = WakeHUD().run()
-    print(json.dumps(out), flush=True)
+    RoyaltyOrbHUD().run()

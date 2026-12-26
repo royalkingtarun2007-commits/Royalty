@@ -346,75 +346,78 @@ def _set_tray_tooltip(text: str):
             pass
 
 
-def _launch_wake_hud() -> dict:
-    """Spawn wake_hud.py via pythonw.exe (zero console) and read its JSON awakening result."""
-    hud_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wake_hud.py")
-    py_exe = setup_startup.find_pythonw()
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_orb_proc = None
+_orb_proc_lock = threading.Lock()
+
+
+def _ensure_orb_running(wait_sec: float = 0.0) -> bool:
+    """Keep the always-live Obsidian & Molten Gold Orb running cleanly in the background."""
+    global _orb_proc
+    with _orb_proc_lock:
+        if _orb_proc is None or _orb_proc.poll() is not None:
+            hud_script = os.path.join(BASE_DIR, "wake_hud.py")
+            py_exe = setup_startup.find_pythonw()
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                _orb_proc = subprocess.Popen(
+                    [py_exe, hud_script],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                )
+            except Exception as exc:
+                print(f"[ROYALTY Orb spawn error] {exc}", flush=True)
+                return False
+    if wait_sec > 0:
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            if wake_hud.notify_orb_signal("SHOW"):
+                return True
+            time.sleep(0.1)
+    return True
+
+
+def _svc_udp_listener():
+    """Listen for OPEN_UI / QUIT signals from the floating ROYALTY Orb (<1ms response)."""
     try:
-        proc = subprocess.run(
-            [py_exe, hud_script],
-            capture_output=True,
-            text=True,
-            timeout=35,
-            creationflags=flags,
-        )
-        raw = (proc.stdout or "").strip().splitlines()
-        if proc.stderr and proc.stderr.strip():
-            print(f"[ROYALTY HUD stderr] {proc.stderr.strip()[:280]}", flush=True)
-        if raw:
-            return json.loads(raw[-1])
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", wake_hud.SVC_UDP_PORT))
+        sock.settimeout(0.8)
     except Exception as exc:
-        print(f"[ROYALTY HUD error] {exc}", flush=True)
-    return {"awoken": False, "command": ""}
+        print(f"[ROYALTY SVC UDP warn] {exc}", flush=True)
+        return
+
+    while True:
+        try:
+            data, _ = sock.recvfrom(512)
+            msg = data.decode("utf-8", errors="ignore").strip().upper()
+            if msg == "OPEN_UI":
+                _ensure_server_running()
+                threading.Thread(target=lambda: open_royalty_window(fullscreen=True, query_param="awakened=1"), daemon=True).start()
+            elif msg == "QUIT":
+                if _tray_icon is not None:
+                    threading.Thread(target=lambda: _quit_service(_tray_icon, None), daemon=True).start()
+                break
+        except socket.timeout:
+            continue
+        except Exception:
+            break
 
 
 def handle_wake_session():
-    """Activated by typing 'qwertyuiop' or hotkey: show HUD, listen for 'Arise', open fullscreen."""
+    """Activated by 'qwertyuiop' or hotkey: wake the floating Orb instantly WITHOUT opening main UI."""
     if not _listen_lock.acquire(blocking=False):
         return
     try:
-        _set_tray_tooltip("ROYALTY — Awaiting 'Arise'...")
-        # Ensure server in background while HUD opens immediately (<120ms)
+        _set_tray_tooltip("ROYALTY — Orb Live (main UI opens only on command)")
         if not _is_port_open(PORT):
             threading.Thread(target=_ensure_server_running, daemon=True).start()
-        res = _launch_wake_hud()
-        if not res.get("awoken"):
-            return
-
-        _ensure_server_running()
-        command = (res.get("command") or "").strip()
-        t_launch = time.time()
-        opened_fresh = open_royalty_window(fullscreen=True, query_param="awakened=cmd" if command else "awakened=1")
-        web_app.load_settings()  # sync configured expressive voice & speed
-
-        if not command:
-            # When opening a fresh window, static/app.js speaks right after the Golden Particles splash finishes!
-            if not opened_fresh:
-                voice.speak("At your command, Your Majesty! I am right here with you.", smart_rewrite=False)
-            return
-
-        _set_tray_tooltip("ROYALTY — Executing command...")
-        try:
-            r = requests.post(
-                f"{BASE_URL}/api/wake_command",
-                json={"message": command},
-                timeout=90,
-            )
-            data = r.json()
-            answer = data.get("answer") or "It is done, Tarun."
-            if data.get("pending_order"):
-                answer += " Wait for your confirmation in the ROYALTY window."
-        except Exception as exc:
-            answer = f"I hit an issue reaching the local service, Tarun: {exc}"
-        # Wait until opening splash finishes cleanly before speaking command answer
-        if opened_fresh:
-            rem = (t_launch + 2.3) - time.time()
-            if rem > 0:
-                time.sleep(rem)
-        voice.speak(answer, smart_rewrite=False)
+        if not wake_hud.notify_orb_signal("WAKE"):
+            _ensure_orb_running(wait_sec=2.5)
+            wake_hud.notify_orb_signal("WAKE")
     finally:
-        _set_tray_tooltip("ROYALTY — Type 'qwertyuiop' then say 'Arise'")
+        _set_tray_tooltip("ROYALTY — Orb Live | Say 'Arise' or type 'qwertyuiop'")
         _listen_lock.release()
 
 
@@ -501,13 +504,17 @@ def _toggle_startup(icon, item):
 
 
 def _quit_service(icon, item):
+    wake_hud.notify_orb_signal("QUIT")
     _stop_server()
     if _hotkey_thread_id:
         try:
             ctypes.windll.user32.PostThreadMessageW(_hotkey_thread_id, WM_QUIT, 0, 0)
         except Exception:
             pass
-    icon.stop()
+    try:
+        icon.stop()
+    except Exception:
+        pass
 
 
 def _acquire_single_instance_mutex():
@@ -529,12 +536,17 @@ def run_service():
 
     _ensure_server_running()
     threading.Thread(target=_hotkey_loop, daemon=True, name="RoyaltyHotkeys").start()
+    threading.Thread(target=_svc_udp_listener, daemon=True, name="RoyaltyOrbCtrl").start()
     threading.Thread(target=voice.warmup_connections, daemon=True, name="RoyaltyWarmup").start()
+    _ensure_orb_running()
 
     menu = pystray.Menu(
-        pystray.MenuItem("Open ROYALTY Full Screen", lambda icon, item: open_royalty_window(fullscreen=True), default=True),
+        pystray.MenuItem('Activate Floating Orb ("Arise")', lambda icon, item: trigger_wake_listen(), default=True),
+        pystray.MenuItem("Show Floating Orb", lambda icon, item: (wake_hud.notify_orb_signal("SHOW") or _ensure_orb_running())),
+        pystray.MenuItem("Hide Floating Orb", lambda icon, item: wake_hud.notify_orb_signal("HIDE")),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Open Main ROYALTY Interface", lambda icon, item: open_royalty_window(fullscreen=True)),
         pystray.MenuItem("Open 127.0.0.1:8000 in Browser", lambda icon, item: webbrowser.open(BASE_URL)),
-        pystray.MenuItem('Activate Wake HUD ("Arise")', lambda icon, item: trigger_wake_listen()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(
             "Server Live (127.0.0.1:8000)",
@@ -553,7 +565,7 @@ def run_service():
     _tray_icon = pystray.Icon(
         "ROYALTY",
         create_tray_icon_image(64),
-        "ROYALTY — 127.0.0.1:8000 Live | Type 'qwertyuiop' -> 'Arise'",
+        "ROYALTY — Floating Orb Live | Say 'Arise' or 'qwertyuiop'",
         menu=menu,
     )
     _tray_icon.run()
