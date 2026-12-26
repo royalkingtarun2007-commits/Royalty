@@ -154,58 +154,58 @@ def notify_orb_signal(msg: str) -> bool:
 
 
 def _render_sphere_rgba(size: int, state: str, frame_idx: int, total_frames: int):
-    """Render one crisp 3D-shaded Dark Obsidian Glass + Molten Gold Aurora Sphere frame."""
+    """Render one crisp 3D-shaded Dark Obsidian Glass + Molten Gold Sphere frame (calm breathing, zero spin)."""
     import numpy as np
-    from PIL import Image, ImageDraw, ImageFilter
+    from PIL import Image
 
     ang = (frame_idx / float(max(1, total_frames))) * math.tau
+    breathe = 0.5 + 0.5 * math.sin(ang)  # smooth 0..1 breathing cycle
     ss = size * 2
     cy, cx = np.ogrid[0:ss, 0:ss]
     half = ss * 0.5
-    rad = ss * 0.44  # Leaves clean breathing margin for soft outer rim
+    rad = ss * 0.44
     nx = (cx - half) / rad
     ny = (cy - half) / rad
     r2 = nx * nx + ny * ny
     r = np.sqrt(np.maximum(0.0, r2))
 
-    # Base obsidian glass gradient (pitch obsidian top -> subtle slate bottom edge)
-    bg_r = np.full((ss, ss), 4.0, dtype=np.float32) + 5.0 * np.clip(r2, 0.0, 1.0)
-    bg_g = np.full((ss, ss), 6.0, dtype=np.float32) + 6.0 * np.clip(r2, 0.0, 1.0)
-    bg_b = np.full((ss, ss), 11.0, dtype=np.float32) + 10.0 * np.clip(r2, 0.0, 1.0)
+    # Deep dark obsidian glass sphere (matches reference composition in ROYALTY obsidian & gold)
+    bg_r = np.full((ss, ss), 4.0, dtype=np.float32) + 4.0 * np.clip(r2, 0.0, 1.0)
+    bg_g = np.full((ss, ss), 6.0, dtype=np.float32) + 5.0 * np.clip(r2, 0.0, 1.0)
+    bg_b = np.full((ss, ss), 11.0, dtype=np.float32) + 9.0 * np.clip(r2, 0.0, 1.0)
 
-    # State-tuned soft diffuse internal aurora (silky lower-hemisphere glow, zero harsh outline)
+    # Calm anchored lower-hemisphere aurora (subtle horizontal drift & gentle breathe, NO circular spinning)
     if state == "standby":
-        c1x, c1y = -0.16 + 0.14 * math.cos(ang), 0.50 + 0.08 * math.sin(ang)
-        c2x, c2y = 0.24 - 0.12 * math.sin(ang), 0.40 + 0.10 * math.cos(ang)
-        col1 = (224.0, 162.0, 52.0, 0.78)   # Molten Gold
-        col2 = (168.0, 92.0, 26.0, 0.58)    # Warm Bronze
-        rim_rgb = (188, 146, 62)
-        rim_boost = 0.09 + 0.04 * math.sin(ang)
+        c1x, c1y = -0.10 + 0.03 * math.sin(ang), 0.50 - 0.02 * breathe
+        c2x, c2y = 0.16 - 0.03 * math.sin(ang), 0.44
+        col1 = (218.0, 156.0, 48.0, 0.64 + 0.14 * breathe)   # Calm Molten Gold
+        col2 = (158.0, 86.0, 24.0, 0.48 + 0.10 * breathe)    # Warm Bronze
+        rim_rgb = (182, 140, 58)
+        rim_boost = 0.08 + 0.03 * breathe
     elif state == "listening":
-        c1x, c1y = 0.22 * math.cos(ang), 0.36 + 0.14 * math.sin(ang)
-        c2x, c2y = -0.24 * math.sin(ang * 2), 0.46 - 0.12 * math.cos(ang)
-        col1 = (250.0, 206.0, 96.0, 0.92)   # Radiant Champagne Gold
-        col2 = (218.0, 128.0, 34.0, 0.74)   # Solar Amber
+        c1x, c1y = 0.04 * math.sin(ang), 0.42 - 0.04 * breathe
+        c2x, c2y = -0.12, 0.48
+        col1 = (250.0, 206.0, 96.0, 0.82 + 0.18 * breathe)   # Radiant Champagne Gold
+        col2 = (218.0, 128.0, 34.0, 0.66 + 0.12 * breathe)   # Solar Amber
         rim_rgb = (242, 198, 102)
-        rim_boost = 0.24
+        rim_boost = 0.22 + 0.06 * breathe
     elif state == "busy":
-        c1x, c1y = 0.30 * math.cos(ang * 2), 0.30 * math.sin(ang * 2)
-        c2x, c2y = -0.30 * math.cos(ang * 2), -0.08 * math.sin(ang * 2) + 0.22
-        col1 = (244.0, 192.0, 82.0, 0.88)   # Liquid Gold Vortex
-        col2 = (156.0, 94.0, 212.0, 0.60)   # Cosmic Violet-Gold Accent
+        c1x, c1y = 0.14 * math.sin(ang), 0.34
+        c2x, c2y = -0.14 * math.sin(ang), 0.38
+        col1 = (244.0, 192.0, 82.0, 0.78 + 0.16 * breathe)   # Liquid Gold Shimmer
+        col2 = (156.0, 94.0, 212.0, 0.52 + 0.10 * breathe)   # Subtle Cosmic Violet
         rim_rgb = (224, 178, 96)
-        rim_boost = 0.24
+        rim_boost = 0.20 + 0.06 * breathe
     else:  # speaking
-        pulse = 0.5 + 0.5 * math.sin(ang * 2)
-        c1x, c1y = 0.16 * math.sin(ang), 0.38 + 0.08 * math.cos(ang)
-        c2x, c2y = -0.18 * math.cos(ang), 0.28 - 0.08 * math.sin(ang)
-        col1 = (252.0, 218.0, 126.0, 0.88 + 0.16 * pulse)
-        col2 = (88.0, 204.0, 158.0, 0.54)   # Champagne Gold + Biolume Emerald
+        c1x, c1y = 0.05 * math.sin(ang), 0.40 - 0.03 * breathe
+        c2x, c2y = -0.10, 0.34
+        col1 = (252.0, 218.0, 126.0, 0.80 + 0.20 * breathe)
+        col2 = (88.0, 204.0, 158.0, 0.48 + 0.12 * breathe)   # Champagne Gold + Biolume Emerald
         rim_rgb = (240, 210, 118)
-        rim_boost = 0.22 + 0.08 * pulse
+        rim_boost = 0.20 + 0.08 * breathe
 
-    g1 = np.exp(-(((nx - c1x) ** 2 + (ny - c1y) ** 2) * 2.3)) * col1[3]
-    g2 = np.exp(-(((nx - c2x) ** 2 + (ny - c2y) ** 2) * 2.0)) * col2[3]
+    g1 = np.exp(-(((nx - c1x) ** 2 + (ny - c1y) ** 2) * 2.2)) * col1[3]
+    g2 = np.exp(-(((nx - c2x) ** 2 + (ny - c2y) ** 2) * 1.9)) * col2[3]
 
     # Subtle curved upper dome glass highlight + silky edge falloff
     spec = np.exp(-(((nx + 0.10) ** 2) * 2.0 + ((ny + 0.62) ** 2) * 14.0)) * 0.13
@@ -230,13 +230,13 @@ def _render_sphere_rgba(size: int, state: str, frame_idx: int, total_frames: int
 
 
 def _build_orb_sprite_bank(size: int = 128) -> dict[str, list]:
-    """Pre-bake 12-frame smooth plasma loops for every orb state once at startup."""
+    """Pre-bake 24-frame smooth breathing plasma loops for every orb state once at startup."""
     from PIL import ImageTk
 
     bank = {}
     for st_name in ("standby", "listening", "busy", "speaking"):
         frames = []
-        n_frames = 12
+        n_frames = 24
         for i in range(n_frames):
             pil_im = _render_sphere_rgba(size, st_name, i, n_frames)
             frames.append(ImageTk.PhotoImage(pil_im))
@@ -300,6 +300,23 @@ def _speak_fast_cached(phrase: str):
         pass
 
 
+_NOISE_HALLUCINATIONS = {
+    "thank you", "thank you.", "thanks for watching", "thanks for watching.",
+    "you", "you.", "bye", "bye.", "okay", "ok", "oh", "um", "uh", "hmm",
+    "...", ".", ",", "subtitles by", "amara.org",
+}
+
+
+def _is_noise_transcript(text: str) -> bool:
+    low = re.sub(r"\s+", " ", (text or "").strip().lower())
+    bare = re.sub(r"[.!?,;:]+$", "", low).strip()
+    if len(bare) < 3 or low in _NOISE_HALLUCINATIONS or bare in _NOISE_HALLUCINATIONS:
+        return True
+    if not any(c.isalpha() for c in low):
+        return True
+    return False
+
+
 class RoyaltyOrbHUD:
     """Always-Live Floating Circular Obsidian & Molten Gold Sphere HUD."""
 
@@ -311,7 +328,7 @@ class RoyaltyOrbHUD:
         self.speaking_ev = threading.Event()
         self.wake_trigger_ev = threading.Event()
         self.active_mode = False
-        self.passive_arise = True
+        self.passive_arise = False  # Strict deliberate wake by default (click / qwertyuiop / hotkey) — no accidental room-noise triggers
         self.orb_visible = True
         self.orb_state = "standby"  # standby | listening | busy | speaking
         self.frame_idx = 0
@@ -563,8 +580,20 @@ class RoyaltyOrbHUD:
     def _execute_command_async(self, cmd_text: str):
         """Run spoken command directly via /api/wake_command (no main UI opened unless requested)."""
         clean = (cmd_text or "").strip()
-        if not clean:
+        if not clean or _is_noise_transcript(clean):
+            if self.active_mode:
+                self.events.put(("state", "listening"))
+                self.events.put(("caption", ("Didn't catch that — speak clearly...", 2.5)))
             return
+        # Strip accidental leading 'Arise' if user repeated it inside active mode
+        aw, stripped = parse_wake_phrase(clean)
+        if aw and stripped:
+            clean = stripped
+        elif aw and not stripped:
+            self.events.put(("state", "listening"))
+            self.events.put(("caption", ("Yes — go ahead...", 2.5)))
+            return
+
         if parse_sleep_phrase(clean):
             self._speak_with_orb("Standing by.", cached_only=True)
             self.events.put(("standby", ""))
@@ -585,15 +614,17 @@ class RoyaltyOrbHUD:
                 timeout=60,
             )
             data = r.json() if r.ok else {}
-            answer = (data.get("answer") or "").strip() or "Done."
+            answer = (data.get("answer") or "").strip()
+            if not answer:
+                answer = "I couldn't process that command clearly."
         except Exception as exc:
             answer = f"I hit a local connection snag: {str(exc)[:60]}"
 
         self._speak_with_orb(answer, cached_only=False)
         if self.active_mode and not self.stop_event.is_set():
-            self.active_until = time.monotonic() + 35.0
+            self.active_until = time.monotonic() + 18.0
             self.events.put(("state", "listening"))
-            self.events.put(("caption", ("Listening... (say 'go to sleep' when done)", 3.5)))
+            self.events.put(("caption", ("Listening... (say 'go to sleep' when done)", 3.0)))
 
     def _audio_worker(self):
         """Single low-CPU 16kHz input stream powering both passive 'Arise' wake & low-latency Active Live."""
@@ -705,8 +736,8 @@ class RoyaltyOrbHUD:
                                     wf.setframerate(sample_rate)
                                     wf.writeframes(pcm.tobytes())
                                 norm_wav, secs, peak_rms = voice.active_rms_and_normalize_bytes(buf.getvalue(), trim_silence=True)
-                                min_rms = 45.0 if self.active_mode else 115.0
-                                if secs < 0.18 or peak_rms < min_rms:
+                                min_rms = 95.0 if self.active_mode else 135.0
+                                if secs < 0.25 or peak_rms < min_rms:
                                     continue
 
                                 if not self.active_mode:
@@ -786,8 +817,8 @@ class RoyaltyOrbHUD:
             self.pill_win.withdraw()
 
         if self.orb_visible:
-            # 30fps smooth animation using pre-baked sprites (standby glides slower than active states)
-            stride = 3 if self.orb_state == "standby" else 1
+            # Smooth calm breathing animation (zero jarring spinning!)
+            stride = 3 if self.orb_state == "standby" else 2
             self.tick_acc += 1
             if self.tick_acc >= stride:
                 self.tick_acc = 0
