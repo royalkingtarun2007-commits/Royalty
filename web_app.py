@@ -957,13 +957,28 @@ class _LiveAudioPipeline:
 
 
 def _try_fast_command(raw_text: str, cfg: dict):
-    """Execute unambiguous single-intent system, media, browser, spotlight & app commands in <0.25s with zero LLM latency."""
+    """Execute unambiguous single-intent system, media, WhatsApp, mail, screen, browser & app commands in <0.25s with zero LLM latency."""
     clean = re.sub(r"[.!?]+$", "", (raw_text or "").strip()).strip()
+    clean = re.sub(
+        r"^(?:(?:hey|hi|ok|okay)\s+(?:royalty\s+)?)?(?:(?:can|could|would)\s+you\s+|please\s+|just\s+)+",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    ).strip()
+    clean = re.sub(r"^tell\s+me\s+(?=what\b)", "", clean, flags=re.IGNORECASE).strip()
     low = clean.lower()
     if not low or any(sep in low for sep in (",", ";", " and ", " then ")):
         return None
 
-    # 1. Instant audio/media/screenshot hardware controls
+    # 0. Instant local time / date (0ms)
+    if low in ("time", "what time is it", "what's the time", "whats the time", "current time", "tell me the time"):
+        now_s = datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
+        return "time", "local_clock", {}, {"status": "ok", "time": now_s}, f"It's {now_s}."
+    if low in ("date", "what is the date", "what's the date", "whats the date", "today's date", "todays date", "what day is it", "today"):
+        dt_s = datetime.datetime.now().strftime("%A, %B %d, %Y")
+        return "date", "local_clock", {}, {"status": "ok", "date": dt_s}, f"Today is {dt_s}."
+
+    # 1. Instant audio/media/screenshot/window/shortcut hardware controls
     hw_map = {
         "mute": "volume_mute", "mute volume": "volume_mute", "unmute": "volume_mute", "unmute volume": "volume_mute",
         "volume up": "volume_up", "increase volume": "volume_up", "louder": "volume_up",
@@ -972,6 +987,7 @@ def _try_fast_command(raw_text: str, cfg: dict):
         "next song": "media_next", "next track": "media_next", "skip song": "media_next",
         "previous song": "media_prev", "previous track": "media_prev",
         "take screenshot": "screenshot", "take a screenshot": "screenshot", "capture screen": "screenshot",
+        "lock screen": "lock", "lock laptop": "lock", "lock computer": "lock", "lock pc": "lock",
     }
     if low in hw_map:
         act = hw_map[low]
@@ -979,6 +995,128 @@ def _try_fast_command(raw_text: str, cfg: dict):
         if res.get("status") == "ok":
             msg = f"Saved screenshot to {res['path']}." if act == "screenshot" else f"Done — {act.replace('_', ' ')}."
             return act, "laptop_control", {"action": act}, res, msg
+
+    # 1b. Instant scroll / key / clipboard shortcuts (zero LLM)
+    if cfg.get("desktop_control_enabled", True):
+        kb_shortcuts = {
+            "copy that": ("hotkey", "ctrl+c", "Copied."),
+            "copy": ("hotkey", "ctrl+c", "Copied."),
+            "paste that": ("hotkey", "ctrl+v", "Pasted."),
+            "paste": ("hotkey", "ctrl+v", "Pasted."),
+            "undo": ("hotkey", "ctrl+z", "Undone."),
+            "redo": ("hotkey", "ctrl+y", "Redone."),
+            "select all": ("hotkey", "ctrl+a", "Selected all."),
+            "press enter": ("press", "enter", "Pressed enter."),
+            "press escape": ("press", "esc", "Pressed escape."),
+            "minimize window": ("hotkey", "win+down", "Minimized."),
+            "minimize": ("hotkey", "win+down", "Minimized."),
+            "maximize window": ("hotkey", "win+up", "Maximized."),
+            "maximize": ("hotkey", "win+up", "Maximized."),
+            "show desktop": ("hotkey", "win+d", "Showing desktop."),
+        }
+        if low in kb_shortcuts:
+            k_act, k_val, k_msg = kb_shortcuts[low]
+            res = desktop_tool.keyboard_action(action=k_act, keys=k_val)
+            if res.get("status") == "ok":
+                return k_act, "keyboard_action", {"action": k_act, "keys": k_val}, res, k_msg
+        if low in ("scroll down", "page down"):
+            res = desktop_tool.mouse_action(action="scroll", scroll_amount=-6)
+            if res.get("status") == "ok":
+                return "scroll", "mouse_action", {"action": "scroll", "scroll_amount": -6}, res, "Scrolled down."
+        if low in ("scroll up", "page up"):
+            res = desktop_tool.mouse_action(action="scroll", scroll_amount=6)
+            if res.get("status") == "ok":
+                return "scroll", "mouse_action", {"action": "scroll", "scroll_amount": 6}, res, "Scrolled up."
+
+        m_type = re.match(r"^type\s+(.+)$", clean, flags=re.IGNORECASE)
+        if m_type:
+            txt_to_type = m_type.group(1).strip().strip('"\'')
+            if txt_to_type:
+                res = desktop_tool.keyboard_action(action="type", text=txt_to_type)
+                if res.get("status") == "ok":
+                    return "type", "keyboard_action", {"action": "type", "text": txt_to_type}, res, f"Typed {txt_to_type[:60]}."
+
+        m_click = re.match(r"^click(?:\s+on)?\s+(?:the\s+)?(.+)$", clean, flags=re.IGNORECASE)
+        if m_click:
+            tgt = m_click.group(1).strip()
+            if tgt and len(tgt.split()) <= 4:
+                res = desktop_tool.mouse_action(action="click", target=tgt)
+                if res.get("status") == "ok":
+                    return "click", "mouse_action", {"action": "click", "target": tgt}, res, f"Clicked {tgt}."
+
+    # 1c. Instant See Screen / Describe Screen (skips extra LLM tool-selection round-trip!)
+    if cfg.get("desktop_control_enabled", True) and low in (
+        "see screen", "see my screen", "look at my screen", "what is on my screen",
+        "what's on my screen", "whats on my screen", "read my screen", "describe my screen",
+    ):
+        res = desktop_tool.see_screen(question="Briefly describe what is on screen in 1-2 spoken sentences.", use_ai=True)
+        if res.get("status") == "ok":
+            summ = (res.get("vision_summary") or "").strip()
+            if not summ:
+                ocr = res.get("ocr_lines") or []
+                win_t = res.get("active_window") or "your desktop"
+                summ = f"You are on {win_t}." + (f" Visible text includes: {', '.join(ocr[:4])}." if ocr else "")
+            return "see_screen", "see_screen", {"use_ai": True}, res, summ
+
+    # 1d. Instant WhatsApp reads, chat lists & direct sends (zero LLM delay!)
+    if low in ("list whatsapp chats", "show whatsapp chats", "recent whatsapp chats", "whatsapp chats"):
+        res = whatsapp_tool.whatsapp_action(action="list_chats", limit=6)
+        if res.get("status") == "ok":
+            chats = [c.get("name") or c.get("title") or str(c) for c in (res.get("chats") or [])[:5] if c]
+            msg = f"Recent WhatsApp chats: {', '.join(chats)}." if chats else "I couldn't see any recent WhatsApp chats."
+            return "list_chats", "whatsapp_action", {"action": "list_chats"}, res, msg
+
+    m_wa_read = re.match(
+        r"^(?:read|check|show)\s+(?:my\s+)?(?:latest\s+|new\s+|unread\s+)?(?:whatsapp\s+)?messages?\s+(?:from|with)\s+(.+)$",
+        clean, flags=re.IGNORECASE,
+    )
+    if not m_wa_read:
+        m_wa_read = re.match(r"^(?:read|check)\s+(.+?)'s?\s+(?:whatsapp\s+)?messages?$", clean, flags=re.IGNORECASE)
+    if m_wa_read or low in ("read whatsapp", "read whatsapp messages", "check whatsapp", "check whatsapp messages", "read my whatsapp", "read my messages", "check my messages"):
+        recip = m_wa_read.group(1).strip() if m_wa_read else ""
+        if recip.lower() in ("my", "new", "unread", "latest", "recent", "whatsapp"):
+            recip = ""
+        res = whatsapp_tool.whatsapp_action(action="read_messages", recipient=recip, limit=6)
+        if res.get("status") == "ok":
+            msgs = res.get("messages") or []
+            label = res.get("chat") or recip or "the active chat"
+            if msgs:
+                preview = ". ".join(str(m)[:100] for m in msgs[-3:])
+                return "read_messages", "whatsapp_action", {"action": "read_messages", "recipient": recip}, res, f"Latest messages from {label}: {preview}."
+            return "read_messages", "whatsapp_action", {"action": "read_messages", "recipient": recip}, res, f"No readable recent messages in {label}."
+
+    m_wa_send = re.match(
+        r"^(?:send\s+(?:a\s+)?(?:whatsapp|message|msg|text)\s+to|whatsapp|message|text)\s+(.+?)\s+(?:saying|that|:|-)\s+(.+)$",
+        clean, flags=re.IGNORECASE,
+    )
+    if m_wa_send:
+        recip = m_wa_send.group(1).strip()
+        msg_body = m_wa_send.group(2).strip()
+        if recip and msg_body:
+            res = whatsapp_tool.send_whatsapp(recipient=recip, message=msg_body)
+            st = res.get("status")
+            if st == "sent":
+                return "send_whatsapp", "send_whatsapp", {"recipient": recip, "message": msg_body}, res, f"Sent to {res.get('recipient', recip)}."
+            if st == "drafted_not_sent":
+                return "send_whatsapp", "send_whatsapp", {"recipient": recip, "message": msg_body}, res, f"I typed the message to {recip}, but couldn't confirm it sent."
+            if st == "not_found":
+                return "send_whatsapp", "send_whatsapp", {"recipient": recip, "message": msg_body}, res, f"I couldn't find {recip} in WhatsApp contacts."
+
+    # 1e. Instant unread email check (zero LLM detour!)
+    if low in ("read my emails", "read my mail", "check my emails", "check my mail", "check mail", "check emails", "unread emails", "any new emails", "any new mail", "latest emails"):
+        try:
+            res = gmail_tool.search_mails("is:unread newer_than:7d", max_results=5)
+            items = res.get("messages") or res.get("emails") or []
+            if items:
+                brief = []
+                for it in items[:4]:
+                    frm = re.sub(r"<.*?>", "", str(it.get("from", "Unknown"))).strip().strip('"')
+                    subj = str(it.get("subject", "No subject")).strip()
+                    brief.append(f"{frm}: {subj}")
+                return "search_mails", "search_mails", {"query": "is:unread newer_than:7d"}, res, f"You have {len(items)} unread emails. " + ". ".join(brief) + "."
+            return "search_mails", "search_mails", {"query": "is:unread newer_than:7d"}, res, "No unread emails from the past week."
+        except Exception:
+            pass
 
     if low in ("laptop status", "system status", "check cpu", "check ram", "battery status", "check battery"):
         res = system_tool.laptop_status(include_processes=False)

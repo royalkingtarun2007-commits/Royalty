@@ -510,6 +510,7 @@ def _clean_for_speech(text, space_acronyms: bool = False):
         ):
             clean = re.sub(pat, rep, clean, flags=re.IGNORECASE if pat.startswith(r"\bVS") else 0)
     for pat, rep in (
+        (r"\bTarun\b", "Tharun"),
         (r"\be\.g\.\b", "for example"),
         (r"\bi\.e\.\b", "that is"),
         (r"\betc\.", "etcetera"),
