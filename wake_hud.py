@@ -567,6 +567,7 @@ def _prewarm_voice_conn():
     try:
         import voice
         voice._stt_session()
+        voice._get_genai_client()
         voice._get_edge_runner()
     except Exception:
         pass
@@ -635,6 +636,7 @@ class RoyaltyOrbHUD:
         self.active_mode = False
         self.shadow_mode = False     # Ghostly 16% opacity + Win32 click-through ("work in the shadows")
         self.invisible_mode = False  # 0% opacity active ghost ("go invisible") — still listens & executes!
+        self.show_captions = False   # Pure voice + living sphere only (NO text popup before or during voice!)
         self.passive_arise = True    # 100% LOCAL offline Vosk listener (zero cloud calls while hidden!)
         self.orb_visible = False     # Hidden silently in background until 'Arise' is spoken
         self.orb_state = "listening"
@@ -682,8 +684,16 @@ class RoyaltyOrbHUD:
             self.root, tearoff=0, bg="#080B13", fg="#F4E9CE",
             activebackground="#1A2033", activeforeground="#FFD87D", bd=0,
         )
+        voice_sub = tk.Menu(
+            self.menu, tearoff=0, bg="#080B13", fg="#F4E9CE",
+            activebackground="#1A2033", activeforeground="#FFD87D", bd=0,
+        )
+        for vn in ("Neno", "Arlo", "Finn", "Gero"):
+            label = f"{vn} (Default)" if vn == "Neno" else vn
+            voice_sub.add_command(label=label, command=lambda v=vn: self._set_voice(v))
         self.menu.add_command(label="Open Main ROYALTY Interface", command=self._open_main_ui)
         self.menu.add_command(label="Work in the Shadows (Transparent)", command=lambda: self.events.put(("shadow_now", "")))
+        self.menu.add_cascade(label="Voice", menu=voice_sub)
         self.menu.add_command(label="Toggle Offline 'Arise'/'Fall' Mic", command=self._toggle_passive)
         self.menu.add_separator()
         self.menu.add_command(label="Fall (Stop & Hide)", command=lambda: self.events.put(("fall_now", "")))
@@ -944,8 +954,17 @@ class RoyaltyOrbHUD:
             self._target_alpha = 255
             self._show_caption("Back from the shadows — Listening...", 2.5)
 
+    def _set_voice(self, voice_name: str):
+        try:
+            import voice
+            chosen = voice.set_voice_profile(voice_name)
+            print(f"[ROYALTY Core] Voice switched to {chosen}", flush=True)
+        except Exception:
+            pass
+
     def _show_caption(self, text: str, duration_s: float = 3.0):
-        if not text or not self.active_mode or self.shadow_mode:
+        # Pure voice experience: never flash text captions before or during voice output
+        if not self.show_captions or not text or not self.active_mode or self.shadow_mode:
             self.pill_win.withdraw()
             return
         self._pill_lbl.config(text=text[:94])
@@ -1060,6 +1079,8 @@ class RoyaltyOrbHUD:
                     self.events.put(("invisible_now", ""))
                 elif msg == "REVEAL":
                     self.events.put(("reveal_now", ""))
+                elif msg.startswith("VOICE:"):
+                    self._set_voice(data.decode("utf-8", errors="ignore").split(":", 1)[1].strip())
                 elif msg in ("FALL", "HIDE"):
                     self.events.put(("fall_now", ""))
                 elif msg == "TOGGLE_SHOW":
@@ -1080,21 +1101,22 @@ class RoyaltyOrbHUD:
         if turn_id != self._turn_id or not self.active_mode or self.stop_event.is_set():
             return
         self.speaking_ev.set()
-        self.events.put(("state", "speaking"))
-        self.events.put(("caption", (text[:90], 0.0)))
         try:
             import voice
-            voice.speak(text, smart_rewrite=False)
+            voice.speak(
+                text,
+                smart_rewrite=False,
+                on_audio_start=lambda: self.events.put(("state", "speaking")) if turn_id == self._turn_id else None,
+            )
         except Exception:
             pass
         finally:
             if turn_id == self._turn_id:
-                time.sleep(0.28)  # reverb guard before re-opening command VAD
+                time.sleep(0.28)
             self.speaking_ev.clear()
             if turn_id == self._turn_id and self.active_mode and not self.stop_event.is_set():
                 self.active_until = time.monotonic() + (180.0 if self.shadow_mode else 35.0)
                 self.events.put(("state", "listening"))
-                self.events.put(("caption", ("Listening... (say 'Fall' to hide)", 0.0)))
 
     def _execute_command_async(self, cmd_text: str, turn_id: int):
         """Run spoken command cleanly on worker thread so 'Fall' or 'Shadows' interrupts ANY stage."""

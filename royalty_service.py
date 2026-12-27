@@ -453,11 +453,18 @@ def run_service():
     _ensure_orb_running(wait_sec=2.0)
     threading.Thread(target=_orb_watchdog_loop, daemon=True, name="RoyaltyOrbWatchdog").start()
 
+    voice_menu = pystray.Menu(
+        pystray.MenuItem("Neno (Default)", lambda icon, item: wake_hud.notify_orb_signal("VOICE:Neno")),
+        pystray.MenuItem("Arlo", lambda icon, item: wake_hud.notify_orb_signal("VOICE:Arlo")),
+        pystray.MenuItem("Finn", lambda icon, item: wake_hud.notify_orb_signal("VOICE:Finn")),
+        pystray.MenuItem("Gero", lambda icon, item: wake_hud.notify_orb_signal("VOICE:Gero")),
+    )
     menu = pystray.Menu(
         pystray.MenuItem('Wake ROYALTY ("Arise")', lambda icon, item: trigger_wake_listen(), default=True),
         pystray.MenuItem("Work in the Shadows (Transparent)", lambda icon, item: wake_hud.notify_orb_signal("SHADOW")),
         pystray.MenuItem("Reveal Core (Full Opacity)", lambda icon, item: wake_hud.notify_orb_signal("REVEAL")),
         pystray.MenuItem('Fall / Hide ("Fall")', lambda icon, item: wake_hud.notify_orb_signal("FALL")),
+        pystray.MenuItem("Voice", voice_menu),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Open Main ROYALTY Interface", lambda icon, item: open_royalty_window(fullscreen=True)),
         pystray.MenuItem("Open 127.0.0.1:8000 in Browser", lambda icon, item: webbrowser.open(BASE_URL)),

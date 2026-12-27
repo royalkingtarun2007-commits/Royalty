@@ -30,8 +30,46 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 STT_MODEL = "whisper-large-v3-turbo"
-EDGE_VOICE = os.environ.get("AGENT_VOICE", "").strip() or "en-IN-PrabhatNeural"
-EDGE_RATE = "+2%"
+GEMINI_VOICES = ("Neno", "Arlo", "Finn", "Gero")
+GEMINI_TTS_MODELS = ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts")
+_GEMINI_LEGACY_MAP = {"Neno": "Orus", "Arlo": "Puck", "Finn": "Fenrir", "Gero": "Charon"}
+_GEMINI_TTS_COOLDOWN: dict[str, float] = {}
+_GENAI_CLIENT = None
+_GENAI_LOCK = threading.Lock()
+_ACTIVE_PCM_STREAM = None
+
+
+def resolve_gemini_voice(name: str = "") -> str:
+    """Resolve user voice selection onto native Gemini 3.8 voices (Neno default)."""
+    cand = (name or "").strip().lower()
+    for v in GEMINI_VOICES:
+        if cand == v.lower():
+            return v
+    return "Neno"
+
+
+GEMINI_VOICE = resolve_gemini_voice(os.environ.get("ROYALTY_VOICE", "") or os.environ.get("AGENT_VOICE", "") or "Neno")
+EDGE_VOICE = os.environ.get("EDGE_BACKUP_VOICE", "").strip() or "en-US-AndrewMultilingualNeural"
+EDGE_RATE = "+0%"
+
+
+def set_voice_profile(name: str) -> str:
+    """Switch active ROYALTY studio voice live ('Neno', 'Arlo', 'Finn', 'Gero')."""
+    global GEMINI_VOICE
+    GEMINI_VOICE = resolve_gemini_voice(name)
+    return GEMINI_VOICE
+
+
+def _get_genai_client():
+    global _GENAI_CLIENT
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        return None
+    with _GENAI_LOCK:
+        if _GENAI_CLIENT is None:
+            from google import genai
+            _GENAI_CLIENT = genai.Client(api_key=key)
+        return _GENAI_CLIENT
 LIVE_GREETING = "I am at your command, my king. What can I do for you?"
 MIN_RMS = 85.0
 MIN_SECONDS = 0.28
@@ -420,7 +458,7 @@ def _fix_mojibake(text: str, strip: bool = True) -> str:
 
 
 # ---------------- faithful speech formatting & emotional prosody ----------------
-def _clean_for_speech(text):
+def _clean_for_speech(text, space_acronyms: bool = False):
     """Strip markdown formatting while keeping EVERY actual word faithful to the screen text."""
     if not text:
         return ""
@@ -437,10 +475,8 @@ def _clean_for_speech(text):
         if "|" in s and s.count("|") >= 2:
             cells = [c.strip() for c in s.strip("|").split("|") if c.strip()]
             s = ". ".join(cells)
-        # Strip leading markdown heading hashes and bullet dashes
         s = re.sub(r"^#{1,6}\s+", "", s)
         s = re.sub(r"^[-*•+]\s+", "", s)
-        # Convert markdown links [label](url) to label; omit raw URLs cleanly
         s = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", s)
         s = re.sub(r"\(?\bhttps?://\S+\)?", "", s)
         s = s.strip()
@@ -456,22 +492,24 @@ def _clean_for_speech(text):
     clean = clean.replace("“", " ").replace("”", " ").replace("‘", "'").replace("’", "'")
     clean = re.sub(r"[-–—_=]{2,}", ", ", clean)
     clean = re.sub(r"[*`~>#]", "", clean)
-    clean = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf]", "", clean)  # strip emojis so TTS doesn't read icon names
+    clean = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf]", "", clean)
     clean = re.sub(r"\u20b9\s*([0-9,]+(?:\.[0-9]+)?)", r"\1 rupees", clean)
     clean = clean.replace("\u20b9", "rupees ")
     clean = re.sub(r"(\d)\s*%", r"\1 percent", clean)
-    # Pronunciation polish for acronyms, symbols & technical names spoken aloud
+    if space_acronyms:
+        for pat, rep in (
+            (r"\bVS\s*Code\b", "V S Code"),
+            (r"\bCSE\b", "C S E"),
+            (r"\bCPU\b", "C P U"),
+            (r"\bGPU\b", "G P U"),
+            (r"\bAPI\b", "A P I"),
+            (r"\bURL\b", "U R L"),
+            (r"\bPDF\b", "P D F"),
+            (r"\bSMS\b", "S M S"),
+            (r"\bOTP\b", "O T P"),
+        ):
+            clean = re.sub(pat, rep, clean, flags=re.IGNORECASE if pat.startswith(r"\bVS") else 0)
     for pat, rep in (
-        (r"\bVS\s*Code\b", "V S Code"),
-        (r"\bCSE\b", "C S E"),
-        (r"\bCPU\b", "C P U"),
-        (r"\bGPU\b", "G P U"),
-        (r"\bAPI\b", "A P I"),
-        (r"\bURL\b", "U R L"),
-        (r"\bPDF\b", "P D F"),
-        (r"\bSMS\b", "S M S"),
-        (r"\bOTP\b", "O T P"),
-        (r"\bRAM\b", "ram"),
         (r"\be\.g\.\b", "for example"),
         (r"\bi\.e\.\b", "that is"),
         (r"\betc\.", "etcetera"),
@@ -479,7 +517,7 @@ def _clean_for_speech(text):
         (r"@gmail\.com\b", " at gmail dot com"),
         (r"_+", " "),
     ):
-        clean = re.sub(pat, rep, clean, flags=re.IGNORECASE if pat.startswith(r"\bVS") or pat.startswith(r"\be\.") or pat.startswith(r"\bi\.") or pat.startswith(r"\betc") or "gmail" in pat else 0)
+        clean = re.sub(pat, rep, clean, flags=re.IGNORECASE)
     clean = re.sub(r"\s+([.,!?;:])", r"\1", clean)
     clean = re.sub(r"\.{2,}", ".", clean)
     clean = re.sub(r"\s+", " ", clean).strip()
@@ -585,11 +623,17 @@ _ACTIVE_OFFLINE_ENGINE = None
 
 
 def stop_speaking():
-    """Immediately interrupt any ongoing Edge TTS or offline speech playback (<25ms)."""
-    global _SPEAK_GEN
+    """Immediately interrupt Gemini PCM stream, Edge TTS, or offline speech playback (<25ms)."""
+    global _SPEAK_GEN, _ACTIVE_PCM_STREAM
     _STOP_SPEAK_EVENT.set()
     with _SPEAK_GEN_LOCK:
         _SPEAK_GEN += 1
+    pcm_st = _ACTIVE_PCM_STREAM
+    if pcm_st is not None:
+        try:
+            pcm_st.abort()
+        except Exception:
+            pass
     try:
         import pygame
         if pygame.mixer.get_init():
@@ -886,8 +930,112 @@ def _speak_offline(text, gen: int | None = None):
             _ACTIVE_OFFLINE_ENGINE = None
 
 
-def speak(text, smart_rewrite=False):
-    """Speak exact text aloud smoothly & interruptibly: warm Edge TTS -> offline Windows fallback."""
+def _parse_pcm_rate(mime: str) -> int:
+    m = re.search(r"rate=(\d+)", mime or "", re.IGNORECASE)
+    return int(m.group(1)) if m else 24000
+
+
+def _speak_gemini_stream(text: str, gen: int | None = None, on_audio_start=None):
+    """Stream real Gemini 3.8 Native TTS voices (Neno/Arlo/Finn/Gero) directly to speakers as 24kHz PCM."""
+    global _ACTIVE_PCM_STREAM
+    client = _get_genai_client()
+    if client is None:
+        raise RuntimeError("GEMINI_API_KEY not set")
+    from google.genai import types
+    import sounddevice as sd
+
+    voice_pref = resolve_gemini_voice(GEMINI_VOICE)
+    now = time.time()
+    errors = []
+    for mdl in GEMINI_TTS_MODELS:
+        if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+            return True
+        if _GEMINI_TTS_COOLDOWN.get(mdl, 0.0) > now:
+            continue
+        use_voice = _GEMINI_LEGACY_MAP.get(voice_pref, "Orus") if mdl.startswith("gemini-2.5") else voice_pref
+        stream_out = None
+        got_audio = False
+        first_chunk = True
+        try:
+            resp_iter = client.models.generate_content_stream(
+                model=mdl,
+                contents=text,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=use_voice)
+                        )
+                    ),
+                ),
+            )
+            for ch in resp_iter:
+                if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+                    return True
+                cands = getattr(ch, "candidates", None) or []
+                if not cands or not getattr(cands[0], "content", None):
+                    continue
+                for part in getattr(cands[0].content, "parts", None) or []:
+                    idata = getattr(part, "inline_data", None)
+                    raw = getattr(idata, "data", None) if idata else None
+                    if not raw:
+                        continue
+                    mime = (getattr(idata, "mime_type", "") or "").lower()
+                    pcm = raw
+                    if first_chunk and ("wav" in mime or raw[:4] == b"RIFF"):
+                        if len(raw) > 44:
+                            pcm = raw[44:]
+                        else:
+                            continue
+                    if len(pcm) % 2 == 1:
+                        pcm = pcm[:-1]
+                    if not pcm:
+                        continue
+                    if stream_out is None:
+                        sr = _parse_pcm_rate(mime)
+                        stream_out = sd.RawOutputStream(samplerate=sr, channels=1, dtype="int16", blocksize=0)
+                        stream_out.start()
+                        _ACTIVE_PCM_STREAM = stream_out
+                        if on_audio_start:
+                            try:
+                                on_audio_start()
+                            except Exception:
+                                pass
+                    got_audio = True
+                    first_chunk = False
+                    slice_bytes = 1920
+                    for off in range(0, len(pcm), slice_bytes):
+                        if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+                            stream_out.abort()
+                            return True
+                        stream_out.write(pcm[off : off + slice_bytes])
+            if got_audio:
+                return True
+            errors.append(f"{mdl}: empty audio")
+        except Exception as e:
+            msg = str(e)
+            if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+                _GEMINI_TTS_COOLDOWN[mdl] = time.time() + 45.0
+            elif "404" in msg or "NOT_FOUND" in msg:
+                _GEMINI_TTS_COOLDOWN[mdl] = time.time() + 600.0
+            errors.append(f"{mdl}: {msg[:100]}")
+            if got_audio:
+                return True
+        finally:
+            if stream_out is not None:
+                try:
+                    if not _STOP_SPEAK_EVENT.is_set():
+                        stream_out.stop()
+                    stream_out.close()
+                except Exception:
+                    pass
+                if _ACTIVE_PCM_STREAM is stream_out:
+                    _ACTIVE_PCM_STREAM = None
+    raise RuntimeError("; ".join(errors or ["No Gemini TTS model available"]))
+
+
+def speak(text, smart_rewrite=False, on_audio_start=None):
+    """Speak cleanly with Gemini 3.8 Native TTS (Neno default) -> Edge Multilingual -> Windows offline."""
     global _SPEAK_GEN
     spoken = speakable(text, smart_rewrite=smart_rewrite)
     if not spoken:
@@ -896,11 +1044,25 @@ def speak(text, smart_rewrite=False):
         _SPEAK_GEN += 1
         my_gen = _SPEAK_GEN
         _STOP_SPEAK_EVENT.clear()
+
+    if os.environ.get("GEMINI_API_KEY", "").strip():
+        try:
+            _speak_gemini_stream(spoken, gen=my_gen, on_audio_start=on_audio_start)
+            return "stopped" if (_STOP_SPEAK_EVENT.is_set() or my_gen != _SPEAK_GEN) else f"gemini-tts:{GEMINI_VOICE.lower()}"
+        except Exception:
+            pass
+
+    edge_text = _clean_for_speech(text, space_acronyms=True) or spoken
     for name, fn in (("edge", _speak_edge), ("offline-windows", _speak_offline)):
         if _STOP_SPEAK_EVENT.is_set() or my_gen != _SPEAK_GEN:
             return "stopped"
         try:
-            fn(spoken, gen=my_gen)
+            if on_audio_start:
+                try:
+                    on_audio_start()
+                except Exception:
+                    pass
+            fn(edge_text, gen=my_gen)
             return "stopped" if (_STOP_SPEAK_EVENT.is_set() or my_gen != _SPEAK_GEN) else name
         except Exception:
             continue
