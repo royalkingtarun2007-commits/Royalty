@@ -405,8 +405,9 @@ def _svc_udp_listener():
 
     while True:
         try:
-            data, _ = sock.recvfrom(512)
+            data, addr = sock.recvfrom(512)
             msg = data.decode("utf-8", errors="ignore").strip().upper()
+            print(f"[ROYALTY SVC UDP] {msg} from {addr}", flush=True)
             if msg == "OPEN_UI":
                 _ensure_server_running()
                 threading.Thread(target=lambda: open_royalty_window(fullscreen=True, query_param="awakened=1"), daemon=True).start()

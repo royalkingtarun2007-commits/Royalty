@@ -806,6 +806,7 @@ class RoyaltyOrbHUD:
         self._enter_standby()
 
     def _quit_all(self):
+        print(f"[ROYALTY Orb] _quit_all invoked at {time.strftime('%H:%M:%S')}", flush=True)
         self.stop_event.set()
         _send_svc_signal("QUIT")
         try:
