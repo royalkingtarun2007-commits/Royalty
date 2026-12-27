@@ -30,8 +30,8 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 STT_MODEL = "whisper-large-v3-turbo"
-EDGE_VOICE = os.environ.get("AGENT_VOICE", "").strip() or "en-US-BrianNeural"
-EDGE_RATE = "+4%"
+EDGE_VOICE = os.environ.get("AGENT_VOICE", "").strip() or "en-IN-PrabhatNeural"
+EDGE_RATE = "+2%"
 LIVE_GREETING = "I am at your command, my king. What can I do for you?"
 MIN_RMS = 85.0
 MIN_SECONDS = 0.28
@@ -165,7 +165,7 @@ def _transcribe_cloud_bytes(wav_bytes, prompt=None, wake_mode=False):
             "prompt": use_prompt,
             "response_format": "verbose_json",
         },
-        timeout=60,
+        timeout=(3.0, 9.0),
     )
     if r.status_code != 200:
         raise RuntimeError(f"Groq STT HTTP {r.status_code}: {r.text[:200]}")
@@ -179,10 +179,12 @@ def _transcribe_cloud_bytes(wav_bytes, prompt=None, wake_mode=False):
     if segs:
         avg_no_speech = sum(float(s.get("no_speech_prob", 0.0) or 0.0) for s in segs) / len(segs)
         avg_logprob = sum(float(s.get("avg_logprob", 0.0) or 0.0) for s in segs) / len(segs)
-        ns_cap = 0.86 if wake_mode else 0.48
-        if (avg_no_speech >= ns_cap and avg_logprob < -0.55) or avg_no_speech >= 0.88:
+        ns_cap = 0.80 if wake_mode else 0.38
+        if (avg_no_speech >= ns_cap and avg_logprob < -0.50) or avg_no_speech >= 0.82:
             return "", secs
-        if not wake_mode and text.lower().strip(" .,!?") in _HALLUCINATION_PHRASES and (avg_no_speech >= 0.28 or avg_logprob < -0.65):
+        if not wake_mode and avg_logprob < -0.78:
+            return "", secs
+        if not wake_mode and text.lower().strip(" .,!?") in _HALLUCINATION_PHRASES and (avg_no_speech >= 0.24 or avg_logprob < -0.60):
             return "", secs
     if not re.search(r"[a-zA-Z0-9]", text):
         return "", secs
@@ -254,19 +256,19 @@ def active_rms_and_normalize_bytes(wav_bytes, trim_silence=True):
         peak_rms = max(rms_wins) if rms_wins else 0.0
 
     out_pcm = pcm
-    if trim_silence and peak_rms >= MIN_RMS and len(pcm) > int(rate * 0.6):
-        gate = max(20.0, peak_rms * 0.045)
+    if trim_silence and peak_rms >= 42.0 and len(pcm) > int(rate * 0.5):
+        gate = max(18.0, peak_rms * 0.06)
         active = np.where(np.abs(pcm) >= gate)[0]
         if len(active) > 0:
-            pad = int(rate * 0.22)
+            pad = int(rate * 0.16)
             lo = max(0, int(active[0]) - pad)
             hi = min(len(pcm), int(active[-1]) + pad)
-            if hi - lo >= int(rate * 0.28):
+            if hi - lo >= int(rate * 0.24):
                 out_pcm = pcm[lo:hi]
 
     # Gently boost quiet spoken speech without amplifying sub-threshold ambient noise
     abs_peak = float(np.max(np.abs(out_pcm)))
-    boost_floor = MIN_RMS if trim_silence else 42.0
+    boost_floor = 42.0
     if peak_rms >= boost_floor and 0 < abs_peak < 14000.0:
         gain = min(8.0, 14000.0 / abs_peak)
         out_pcm = np.clip(out_pcm * gain, -32767.0, 32767.0)
@@ -303,7 +305,7 @@ def _transcribe_gemini_bytes(wav_bytes, prompt=None):
     p_txt = "Transcribe the exact spoken words in English. Return only the plain transcript with no extra words."
     if prompt:
         p_txt += f" Context: {prompt[:160]}"
-    for model in ("gemini-2.5-flash", "gemini-3.5-flash"):
+    for model in ("gemini-3.5-flash-lite", "gemini-2.5-flash"):
         try:
             resp = client.models.generate_content(
                 model=model,
@@ -458,6 +460,26 @@ def _clean_for_speech(text):
     clean = re.sub(r"\u20b9\s*([0-9,]+(?:\.[0-9]+)?)", r"\1 rupees", clean)
     clean = clean.replace("\u20b9", "rupees ")
     clean = re.sub(r"(\d)\s*%", r"\1 percent", clean)
+    # Pronunciation polish for acronyms, symbols & technical names spoken aloud
+    for pat, rep in (
+        (r"\bVS\s*Code\b", "V S Code"),
+        (r"\bCSE\b", "C S E"),
+        (r"\bCPU\b", "C P U"),
+        (r"\bGPU\b", "G P U"),
+        (r"\bAPI\b", "A P I"),
+        (r"\bURL\b", "U R L"),
+        (r"\bPDF\b", "P D F"),
+        (r"\bSMS\b", "S M S"),
+        (r"\bOTP\b", "O T P"),
+        (r"\bRAM\b", "ram"),
+        (r"\be\.g\.\b", "for example"),
+        (r"\bi\.e\.\b", "that is"),
+        (r"\betc\.", "etcetera"),
+        (r"\s*&\s*", " and "),
+        (r"@gmail\.com\b", " at gmail dot com"),
+        (r"_+", " "),
+    ):
+        clean = re.sub(pat, rep, clean, flags=re.IGNORECASE if pat.startswith(r"\bVS") or pat.startswith(r"\be\.") or pat.startswith(r"\bi\.") or pat.startswith(r"\betc") or "gmail" in pat else 0)
     clean = re.sub(r"\s+([.,!?;:])", r"\1", clean)
     clean = re.sub(r"\.{2,}", ".", clean)
     clean = re.sub(r"\s+", " ", clean).strip()
@@ -787,15 +809,15 @@ def warmup_connections():
 
 
 def _chunk_speech_smooth(text: str, target_chars: int = 360) -> list[str]:
-    """Keep short replies as ONE seamless stream; split long replies cleanly at sentence bounds."""
-    if len(text) <= target_chars:
+    """Emit first sentence separately for ultra-fast speech start when reply >160 chars; keep short replies seamless."""
+    if len(text) <= 160:
         return [text]
     sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
-    if not sents:
+    if len(sents) <= 1:
         return [text]
-    chunks: list[str] = []
+    chunks: list[str] = [sents[0]]  # First sentence starts playing immediately while the rest prefetches!
     cur = ""
-    for s in sents:
+    for s in sents[1:]:
         cand = f"{cur} {s}".strip() if cur else s
         if cur and len(cand) > target_chars:
             chunks.append(cur)

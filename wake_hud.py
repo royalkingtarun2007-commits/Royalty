@@ -225,6 +225,23 @@ def _highpass_i16_chunk(arr_i16, state: list[float], sample_rate: int = 16000, c
     return y
 
 
+def _voice_band_chunk(arr_i16, hp_state: list[float], lp_state: list[float], sample_rate: int = 16000):
+    """Band-pass 220Hz-3400Hz so fan/desk rumble and hiss/clicks don't pollute speech VAD."""
+    import numpy as np
+
+    hp = _highpass_i16_chunk(arr_i16, hp_state, sample_rate=sample_rate, cutoff_hz=220.0)
+    if len(hp) == 0:
+        return hp
+    alpha_lp = (2.0 * math.pi * 3400.0 / float(sample_rate)) / (1.0 + (2.0 * math.pi * 3400.0 / float(sample_rate)))
+    y = np.empty_like(hp)
+    prev = lp_state[0]
+    for i in range(len(hp)):
+        prev = prev + alpha_lp * (float(hp[i]) - prev)
+        y[i] = prev
+    lp_state[0] = prev
+    return y
+
+
 def play_chime(kind: str = "wake"):
     """Play a subtle, crisp non-blocking chime."""
     def _beep():
@@ -1178,7 +1195,8 @@ class RoyaltyOrbHUD:
             return None
 
     def _audio_worker(self):
-        """Single 16kHz mic loop: 100% offline Vosk 'Arise'/'Fall' + cloud Whisper ONLY while awake."""
+        """Single 16kHz mic loop: 100% offline Vosk 'Arise'/'Fall' + vocal-band VAD + fast Whisper."""
+        from collections import deque
         try:
             import numpy as np
             import sounddevice as sd
@@ -1194,13 +1212,15 @@ class RoyaltyOrbHUD:
         chunk_ms = 60
         chunk_frames = int(sample_rate * chunk_ms / 1000)
         hp_state = [0.0, 0.0]
-        noise_floor = 55.0
-        cal_count = 0
+        lp_state = [0.0]
+        ambient_samples: deque[float] = deque(maxlen=40)  # ~2.4s rolling room noise history
+        ambient_floor = 38.0
 
         pre_chunks = []
         speech_chunks = []
         in_speech = False
         hits = 0
+        voiced_chunks = 0
         quiet = 0
         last_cmd_done = 0.0
 
@@ -1214,20 +1234,27 @@ class RoyaltyOrbHUD:
                         arr = data.reshape(-1).copy()
                         pcm_bytes = arr.tobytes()
 
-                        # 1. Always feed 100% LOCAL offline Vosk for instant "Arise" / "Fall"
+                        # Always compute vocal-band RMS (220Hz-3400Hz) for adaptive noise rejection
+                        vb = _voice_band_chunk(arr, hp_state, lp_state, sample_rate=sample_rate)
+                        rms = float(np.sqrt(np.mean(vb ** 2)))
+                        if (not in_speech) and (not self.speaking_ev.is_set()):
+                            ambient_samples.append(rms)
+                            if len(ambient_samples) >= 5:
+                                s_amb = sorted(ambient_samples)
+                                ambient_floor = max(18.0, min(160.0, s_amb[len(s_amb) // 3]))
+
+                        # 1. Always feed 100% LOCAL offline Vosk for instant "Arise" / "Fall" / "Shadows"
                         if rec is not None and (self.passive_arise or self.active_mode):
                             kw = None
                             if rec.AcceptWaveform(pcm_bytes):
                                 res_str = rec.Result()
                                 if self.speaking_ev.is_set():
-                                    # Stricter confidence while speaking so TTS echo doesn't falsely self-hide
-                                    kw, _ = _vosk_extract_keyword(res_str, min_conf_arise=0.95, min_conf_fall=0.90)
+                                    kw, _ = _vosk_extract_keyword(res_str, min_conf_arise=0.96, min_conf_fall=0.90)
                                 elif self.active_mode:
-                                    kw, _ = _vosk_extract_keyword(res_str, min_conf_arise=0.90, min_conf_fall=0.76)
+                                    kw, _ = _vosk_extract_keyword(res_str, min_conf_arise=0.92, min_conf_fall=0.76)
                                 else:
-                                    kw, _ = _vosk_extract_keyword(res_str, min_conf_arise=0.72, min_conf_fall=0.95)
+                                    kw, _ = _vosk_extract_keyword(res_str, min_conf_arise=0.78, min_conf_fall=0.96)
                             else:
-                                # Fast partial check ONLY for crisp "fall" barge-in while awake!
                                 if self.active_mode and not self.speaking_ev.is_set():
                                     try:
                                         p_txt = (json.loads(rec.PartialResult() or "{}").get("partial") or "").strip().lower()
@@ -1245,6 +1272,7 @@ class RoyaltyOrbHUD:
                                     speech_chunks.clear()
                                     pre_chunks.clear()
                                     hits = 0
+                                    voiced_chunks = 0
                                     quiet = 0
                                     self.events.put(("wake_now", ""))
                                 continue
@@ -1253,13 +1281,14 @@ class RoyaltyOrbHUD:
                                 speech_chunks.clear()
                                 pre_chunks.clear()
                                 hits = 0
+                                voiced_chunks = 0
                                 quiet = 0
                                 self.events.put(("fall_now", "chime"))
                                 continue
-                            elif kw == "shadow":
+                            elif kw == "shadow" and self.active_mode:
                                 self.events.put(("shadow_now", ""))
                                 continue
-                            elif kw == "invisible":
+                            elif kw == "invisible" and self.active_mode:
                                 self.events.put(("invisible_now", ""))
                                 continue
                             elif kw == "reveal" and self.active_mode:
@@ -1272,6 +1301,7 @@ class RoyaltyOrbHUD:
                             speech_chunks.clear()
                             pre_chunks.clear()
                             hits = 0
+                            voiced_chunks = 0
                             quiet = 0
                             continue
 
@@ -1282,48 +1312,47 @@ class RoyaltyOrbHUD:
                         if (time.monotonic() - last_cmd_done) < 0.25:
                             continue
 
-                        hp = _highpass_i16_chunk(arr, hp_state, sample_rate=sample_rate)
-                        rms = float(np.sqrt(np.mean(hp ** 2)))
-
-                        if cal_count < 3:
-                            cal_count += 1
-                            noise_floor = max(24.0, min(140.0, rms if cal_count == 1 else (noise_floor * 0.7 + rms * 0.3)))
-                            continue
-
-                        thresh = max(34.0, min(300.0, noise_floor * 1.75))
-                        hold = thresh * 0.62
+                        # Adaptive vocal-band threshold rejects background TV/chatter while catching your voice
+                        thresh = max(56.0, min(280.0, ambient_floor * 2.55))
+                        hold = thresh * 0.58
 
                         if not in_speech:
                             pre_chunks.append(arr)
                             if len(pre_chunks) > 5:
                                 pre_chunks.pop(0)
-                            if rms >= thresh * 1.30:
+                            if rms >= thresh * 1.45:
                                 hits += 2
                             elif rms >= thresh:
                                 hits += 1
                             else:
                                 hits = 0
-                                noise_floor = max(24.0, min(140.0, noise_floor * 0.92 + rms * 0.08))
-                            if hits >= 2:
+                            if hits >= 3:
                                 in_speech = True
                                 quiet = 0
+                                voiced_chunks = hits
                                 speech_chunks = list(pre_chunks)
                                 pre_chunks.clear()
-                                self.active_until = time.monotonic() + 35.0
+                                self.active_until = time.monotonic() + (180.0 if self.shadow_mode else 40.0)
                                 self.events.put(("caption", ("Hearing you...", 0.0)))
                         else:
                             speech_chunks.append(arr)
                             if rms >= hold:
                                 quiet = 0
+                                voiced_chunks += 1
                             else:
                                 quiet += 1
                             max_clip_chunks = int(9.0 * 1000 / chunk_ms)
-                            if quiet >= 7 or len(speech_chunks) >= max_clip_chunks:
+                            if quiet >= 5 or len(speech_chunks) >= max_clip_chunks:  # ~300ms crisp turn end
                                 pcm = np.concatenate(speech_chunks)
+                                v_cnt = voiced_chunks
                                 speech_chunks.clear()
                                 in_speech = False
                                 hits = 0
+                                voiced_chunks = 0
                                 quiet = 0
+
+                                if v_cnt < 3:
+                                    continue
 
                                 buf = io.BytesIO()
                                 with wave.open(buf, "wb") as wf:
@@ -1332,15 +1361,16 @@ class RoyaltyOrbHUD:
                                     wf.setframerate(sample_rate)
                                     wf.writeframes(pcm.tobytes())
                                 norm_wav, secs, peak_rms = voice.active_rms_and_normalize_bytes(
-                                    buf.getvalue(), trim_silence=False
+                                    buf.getvalue(), trim_silence=True
                                 )
-                                if secs < 0.24 or peak_rms < 36.0:
+                                min_peak = max(54.0, ambient_floor * 2.0)
+                                if secs < 0.28 or peak_rms < min_peak:
                                     if self.active_mode:
                                         self.events.put(("caption", ("Listening... (say 'Fall' to hide)", 0.0)))
                                     continue
 
                                 my_turn = self._turn_id
-                                self.active_until = time.monotonic() + 45.0
+                                self.active_until = time.monotonic() + (180.0 if self.shadow_mode else 45.0)
                                 self.events.put(("state", "busy"))
                                 self.events.put(("caption", ("Understanding...", 0.0)))
                                 try:
@@ -1356,7 +1386,6 @@ class RoyaltyOrbHUD:
                                         continue
                                     last_cmd_done = time.monotonic()
                                     self.events.put(("caption", (f"Heard: {txt[:56]}", 0.0)))
-                                    # Run on dedicated thread so 'Fall' stays instant during thinking/speaking!
                                     threading.Thread(
                                         target=self._execute_command_async,
                                         args=(txt, my_turn),

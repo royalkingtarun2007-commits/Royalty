@@ -2040,6 +2040,8 @@ def api_wake_command(req: ChatRequest):
         if system_tool.has_pending():
             system_tool.cancel_pending()
         try:
+            answer, provider = main.handle(text, voice_mode=True)
+        except TypeError:
             answer, provider = main.handle(text)
         except RuntimeError as e:
             return JSONResponse({"error": str(e)}, status_code=503)

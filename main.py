@@ -378,10 +378,10 @@ def _review_if_needed(user_text, turn, answer, answered_by):
     return cross_check.check(user_text, "\n\n".join(parts), answer, answered_by)
 
 
-def handle(user_text):
+def handle(user_text, voice_mode=False):
     global last_context
     last_context = None
-    task = "simple"
+    task = "live" if voice_mode else "simple"
     if user_text.startswith("/deep "):
         task, user_text = "analysis", user_text[6:]
     elif user_text.startswith("/best "):
@@ -391,12 +391,30 @@ def handle(user_text):
     tools_log = []
     turn = [{"role": "user", "content": user_text}]
     turn_provider = evolution_tool.best_provider_for(task)
+    sys_prompt = _build_system()
+    if voice_mode:
+        sys_prompt += (
+            "\n\nVOICE MODE: Execute the requested tool(s) right away. Reply aloud clearly and briefly "
+            "(1-3 natural spoken sentences, no markdown tables, no raw URLs, no bullet symbols)."
+        )
+    max_tok = 520 if voice_mode else (1500 if task in ("analysis", "best") else 1000)
+
     for _ in range(MAX_STEPS):
         history = [m for t in turns[-KEEP_TURNS:] for m in t]
-        messages = [{"role": "system", "content": _build_system()}] + history + turn
-        result = chat(messages, tools=TOOLS, task=task,
-                      max_tokens=1500 if task in ("analysis", "best") else 1000,
-                      prefer_provider=turn_provider)
+        messages = [{"role": "system", "content": sys_prompt}] + history + turn
+        try:
+            result = chat(messages, tools=TOOLS, task=task, max_tokens=max_tok, prefer_provider=turn_provider)
+        except RuntimeError:
+            # Mid-turn resilience: trim older history & flatten foreign tool turns so another model family continues!
+            short_hist = [m for t in turns[-(KEEP_TURNS // 2):] for m in t]
+            retry_turn = router._flatten_tool_turns(turn) if hasattr(router, "_flatten_tool_turns") else turn
+            messages_retry = [{"role": "system", "content": sys_prompt}] + short_hist + retry_turn
+            exclude = (turn_provider,) if turn_provider else ()
+            fallback_task = "simple" if task == "live" else task
+            result = chat(
+                messages_retry, tools=TOOLS, task=fallback_task, max_tokens=max_tok,
+                prefer_provider=None, exclude_providers=exclude,
+            )
         turn_provider = result["provider"]
         msg = result["message"]
         turn.append(msg)  # stored unchanged for this turn (Gemini needs its thought_signature back)
@@ -418,17 +436,23 @@ def handle(user_text):
             st_flag = outcome.get("status", "ok") if isinstance(outcome, dict) else "ok"
             tools_log.append({"name": call["function"]["name"], "status": st_flag, "result": outcome})
             if call["function"]["name"] in ("market_report", "web_research", "get_updates", "read_webpage", "search_jobs", "read_mail", "job_apply_action"):
-                task = task if task == "best" else "analysis"  # stronger model to synthesize numbers or web sources
+                if not voice_mode:
+                    task = task if task == "best" else "analysis"
             turn.append({"role": "tool", "tool_call_id": call["id"],
                          "content": json.dumps(outcome)})
 
-    turns.append([turn[0], {"role": "assistant", "content": "I stopped because that took too many steps."}])
+    if tools_log:
+        done_names = ", ".join(dict.fromkeys(t["name"] for t in tools_log))
+        summary = f"Completed {len(tools_log)} steps using {done_names}, then paused at the safety step limit."
+    else:
+        summary = "I stopped because that took too many steps."
+    turns.append([turn[0], {"role": "assistant", "content": summary}])
     threading.Thread(
         target=evolution_tool.record_task_episode,
         args=(user_text, task, turn_provider or "-", round(time.time() - t_start, 2), tools_log, False, "max_steps"),
         daemon=True,
     ).start()
-    return "I stopped because that took too many steps.", "-"
+    return summary, turn_provider or "-"
 
 
 def startup_brief():

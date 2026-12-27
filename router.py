@@ -65,27 +65,27 @@ def _env_int(name, default):
 # pool: providers that share one limited total budget (see POOLS).
 # NOTE: model names change often. A 404 in router.log means the model name is out of date.
 PROVIDERS = [
-    # ---- active immediately with GEMINI_API_KEY + GROQ_API_KEY ----
-    {"name": "groq-fast", "family": "openai", "enabled": True, "key": "GROQ_API_KEY",
-     "base": "https://api.groq.com/openai/v1",
-     "model": "openai/gpt-oss-20b",
-     "priority": {"live": 0.2, "simple": 0.5, "analysis": 6}, "max_chars": 48000},
-    {"name": "groq", "family": "openai", "enabled": True, "key": "GROQ_API_KEY",
-     "base": "https://api.groq.com/openai/v1",
-     "model": "openai/gpt-oss-120b",
-     "priority": {"live": 1.8, "simple": 1.6, "analysis": 7.5, "review": 4}, "max_chars": 48000},
+    # ---- active immediately with GEMINI_API_KEY + GROQ_API_KEY (+ COHERE_API_KEY backup) ----
     {"name": "groq-qwen", "family": "qwen", "enabled": True, "key": "GROQ_API_KEY",
      "base": "https://api.groq.com/openai/v1",
      "model": "qwen/qwen3.8-27b",
-     "priority": {"live": 2.4, "simple": 2.5, "analysis": 5, "review": 2.5}, "max_chars": 48000},
+     "priority": {"live": 0.15, "simple": 0.35, "analysis": 3.5, "review": 2.0}, "max_chars": 48000},
     {"name": "gemini", "family": "google", "enabled": True, "key": "GEMINI_API_KEY",
      "base": "https://generativelanguage.googleapis.com/v1beta/openai",
      "model": "gemini-3.5-flash-lite",
-     "priority": {"live": 0.7, "simple": 0.8, "analysis": 1, "review": 5, "best": 3}, "max_chars": 400000},
+     "priority": {"live": 0.45, "simple": 0.55, "analysis": 1.0, "review": 5, "best": 3}, "max_chars": 400000},
+    {"name": "groq-fast", "family": "openai", "enabled": True, "key": "GROQ_API_KEY",
+     "base": "https://api.groq.com/openai/v1",
+     "model": "openai/gpt-oss-20b",
+     "priority": {"live": 0.95, "simple": 1.0, "analysis": 6}, "max_chars": 48000},
+    {"name": "groq", "family": "openai", "enabled": True, "key": "GROQ_API_KEY",
+     "base": "https://api.groq.com/openai/v1",
+     "model": "openai/gpt-oss-120b",
+     "priority": {"live": 1.6, "simple": 1.5, "analysis": 7.5, "review": 4}, "max_chars": 48000},
     {"name": "gemini-flash", "family": "google", "enabled": True, "key": "GEMINI_API_KEY",
      "base": "https://generativelanguage.googleapis.com/v1beta/openai",
      "model": "gemini-3.5-flash",
-     "priority": {"live": 2.6, "simple": 2.2, "analysis": 2.5, "review": 3.5, "best": 1.5}, "max_chars": 400000},
+     "priority": {"live": 2.8, "simple": 2.4, "analysis": 2.5, "review": 3.5, "best": 1.5}, "max_chars": 400000},
 
     # ---- ready as soon as you add their free API key in .env ----
     {"name": "cerebras", "family": "openai", "enabled": True, "key": "CEREBRAS_API_KEY",
@@ -108,7 +108,7 @@ PROVIDERS = [
      "priority": {"live": 2.5, "simple": 3}, "max_chars": 100000},
     {"name": "cohere", "family": "cohere", "enabled": True, "key": "COHERE_API_KEY",
      "base": "https://api.cohere.ai/compatibility/v1", "model": "command-a-03-2025",
-     "priority": {"simple": 4.5, "analysis": 6, "review": 4.5}, "max_chars": 80000},
+     "priority": {"live": 1.4, "simple": 1.8, "analysis": 4.2, "review": 4.0}, "max_chars": 80000},
     {"name": "openrouter", "family": "openrouter", "enabled": True, "key": "OPENROUTER_API_KEY",
      "base": "https://openrouter.ai/api/v1", "model": "openrouter/free", "daily_limit": 45,
      "priority": {"live": 6, "simple": 6, "analysis": 7, "review": 4.8, "best": 7}, "max_chars": 60000},
@@ -166,7 +166,7 @@ def get_provider_stats(name):
 
 
 def _task_timeout(task):
-    return (3.5, 14) if task in ("live", "simple") else (6, 26)
+    return (3.0, 7.5) if task in ("live", "simple") else (5.0, 18.0)
 
 
 def _log(text):
@@ -466,10 +466,38 @@ def _select_candidates(messages, tools, task, prefer_provider, exclude_families,
     return messages, cands
 
 
+def _soonest_cooldown_wait(task, size, exclude_families=(), exclude_providers=()):
+    """If all eligible providers are temporarily cooling down, return seconds until the soonest unlocks."""
+    now = time.time()
+    waits = []
+    for p in PROVIDERS:
+        name = p["name"]
+        if not p["enabled"] or name in disabled_now:
+            continue
+        if name in exclude_providers or p.get("family") in exclude_families:
+            continue
+        if not os.environ.get(p["key"], "").strip() or any(not os.environ.get(n, "").strip() for n in p.get("needs", [])):
+            continue
+        if p["priority"].get(task) is None or size > p["max_chars"]:
+            continue
+        cd = cooldown_until.get(name, 0)
+        if cd > now:
+            waits.append(cd - now)
+    return min(waits) if waits else None
+
+
 def chat(messages, tools=None, task="simple", max_tokens=1000, prefer_provider=None,
          exclude_families=(), exclude_providers=()):
     reasons = []
     messages, cands = _select_candidates(messages, tools, task, prefer_provider, exclude_families, exclude_providers)
+
+    if not cands:
+        size = len(json.dumps(messages)) + (len(json.dumps(tools)) if tools else 0)
+        wait_s = _soonest_cooldown_wait(task, size, exclude_families=exclude_families, exclude_providers=exclude_providers)
+        if wait_s is not None and wait_s <= 12.0:
+            _log(f"All providers cooling down; waiting {wait_s:.1f}s for retry")
+            time.sleep(max(0.25, wait_s + 0.15))
+            messages, cands = _select_candidates(messages, tools, task, prefer_provider, exclude_families, exclude_providers)
 
     for p in cands:
         model_name, body, headers, base = _prepare_request(p, messages, tools, task, max_tokens, stream=False)
@@ -477,7 +505,7 @@ def chat(messages, tools=None, task="simple", max_tokens=1000, prefer_provider=N
         try:
             r = _llm_session().post(base + "/chat/completions", headers=headers, json=body, timeout=_task_timeout(task))
         except Exception as e:
-            cooldown_until[p["name"]] = time.time() + 20
+            cooldown_until[p["name"]] = time.time() + 18
             reasons.append(f"{p['name']}: network error")
             _record_stats(p["name"], error=f"timeout/network: {e}")
             _log(f"{p['name']} network error: {e}")
@@ -491,10 +519,15 @@ def chat(messages, tools=None, task="simple", max_tokens=1000, prefer_provider=N
                 r.encoding = "utf-8"
                 message = json.loads(r.content.decode("utf-8", errors="replace"))["choices"][0]["message"]
             except Exception:
-                cooldown_until[p["name"]] = time.time() + 20
+                cooldown_until[p["name"]] = time.time() + 18
                 reasons.append(f"{p['name']}: unreadable reply")
                 _record_stats(p["name"], error="unreadable reply")
                 _log(f"{p['name']} returned an unreadable reply: {r.text[:150]}")
+                continue
+            if not (message.get("content") or "").strip() and not message.get("tool_calls"):
+                reasons.append(f"{p['name']}: empty reply")
+                _record_stats(p["name"], error="empty reply")
+                _log(f"{p['name']} returned empty reply, failing over to next provider")
                 continue
             if tools and not _valid_tool_calls(message):
                 reasons.append(f"{p['name']}: bad tool-call JSON")
