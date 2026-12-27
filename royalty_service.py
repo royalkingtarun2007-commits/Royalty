@@ -351,7 +351,7 @@ def _svc_udp_listener():
                 threading.Thread(target=lambda: open_royalty_window(fullscreen=True, query_param="awakened=1"), daemon=True).start()
             elif msg == "QUIT":
                 if _tray_icon is not None:
-                    threading.Thread(target=lambda: _quit_service(_tray_icon, None), daemon=True).start()
+                    threading.Thread(target=lambda: _quit_service(_tray_icon, None, source="udp"), daemon=True).start()
                 break
         except socket.timeout:
             continue
@@ -413,9 +413,18 @@ def _toggle_startup(icon, item):
         pass
 
 
-def _quit_service(icon, item):
+def _quit_service(icon, item, source: str = "tray"):
     global _svc_stopping
     _svc_stopping = True
+    msg = f"[ROYALTY {time.strftime('%Y-%m-%d %H:%M:%S')}] _quit_service(source={source})"
+    print(msg, flush=True)
+    try:
+        with open(_LOG_FILE, "a", encoding="utf-8") as lf:
+            lf.write(msg + "\n")
+    except OSError:
+        pass
+    wake_hud.notify_orb_signal("QUIT")
+    time.sleep(0.05)
     wake_hud.notify_orb_signal("QUIT")
     _stop_server()
     if _hotkey_thread_id:

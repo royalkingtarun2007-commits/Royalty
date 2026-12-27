@@ -960,7 +960,7 @@ def _try_fast_command(raw_text: str, cfg: dict):
     """Execute unambiguous single-intent system, media, WhatsApp, mail, screen, browser & app commands in <0.25s with zero LLM latency."""
     clean = re.sub(r"[.!?]+$", "", (raw_text or "").strip()).strip()
     clean = re.sub(
-        r"^(?:(?:hey|hi|ok|okay)\s+(?:royalty\s+)?)?(?:(?:can|could|would)\s+you\s+|please\s+|just\s+)+",
+        r"^(?:(?:hey|hi|ok|okay)\s+(?:royalty\s+)?)?(?:i\s+(?:said|asked(?:\s+you)?|told\s+you)(?:\s+you(?:'d|\s+would|\s+should))?(?:\s+to)?\s+|(?:can|could|would)\s+you\s+(?:go\s+ahead\s+and\s+)?|go\s+ahead\s+and\s+|please\s+|just\s+|now\s+)+",
         "",
         clean,
         flags=re.IGNORECASE,
@@ -970,18 +970,45 @@ def _try_fast_command(raw_text: str, cfg: dict):
     if not low:
         return None
 
-    # 0. Instant 'open youtube and play ...' / 'play <song>' (MUST run before comma/'and' skip!)
+    # 0. Instant 'open youtube and play ...' / 'play <song>' (skip Spotify!)
     m_ytplay = re.match(
         r"^(?:open\s+youtube\s+and\s+)?(?:play(?:\s+on\s+youtube)?|youtube\s+play)\s+(.+)$",
         clean, flags=re.IGNORECASE,
     )
-    if m_ytplay and cfg.get("desktop_control_enabled", True) and low not in ("play music", "resume music"):
+    if (
+        m_ytplay
+        and cfg.get("desktop_control_enabled", True)
+        and low not in ("play music", "resume music")
+        and not re.search(r"\bon\s+spotify\s*$", low)
+    ):
         raw_song = re.sub(r"\s+on\s+youtube$", "", m_ytplay.group(1).strip(), flags=re.IGNORECASE).strip()
         if raw_song.lower() in ("a song", "some song", "something", "something random", "a random song", "random song", "any song", "songs", "music"):
             raw_song = "trending chill hits playlist"
         res = desktop_tool.browser_action("youtube_play", raw_song)
         if res.get("status") == "ok":
             return "youtube_play", "browser_action", {"action": "youtube_play", "query_or_url": raw_song}, res, f"Playing {raw_song} on YouTube."
+
+    # 0b. Instant multi-clause WhatsApp send (MUST run before comma/'and' skip!)
+    m_wa_fast = (
+        re.match(r"^(?:open\s+whatsapp\s+and\s+)?(?:send\s+(?:a\s+)?(?:whatsapp\s+|msg\s+|message\s+|text\s+)*to|whatsapp|message|text)\s+(.+?)\s+(?:saying|that|:|-)\s+(.+)$", clean, flags=re.IGNORECASE)
+        or re.match(r"^(?:open\s+whatsapp\s+and\s+)?send\s+(.+?)\s+to\s+(.+?)\s+(?:on|in)\s+whatsapp$", clean, flags=re.IGNORECASE)
+    )
+    if m_wa_fast:
+        if " to " in low and re.search(r"\s+(?:on|in)\s+whatsapp$", low):
+            msg_body = m_wa_fast.group(1).strip().strip('"\'')
+            recip = m_wa_fast.group(2).strip()
+        else:
+            recip = m_wa_fast.group(1).strip()
+            msg_body = m_wa_fast.group(2).strip().strip('"\'')
+        if recip and msg_body and recip.lower() != "royalty":
+            res = whatsapp_tool.send_whatsapp(recipient=recip, message=msg_body)
+            st = res.get("status")
+            if st == "sent":
+                return "send_whatsapp", "send_whatsapp", {"recipient": recip, "message": msg_body}, res, f"Sent to {res.get('recipient', recip)}."
+            if st == "drafted_not_sent":
+                return "send_whatsapp", "send_whatsapp", {"recipient": recip, "message": msg_body}, res, f"I typed the message to {recip}, but couldn't confirm it sent."
+            if st == "not_found":
+                return "send_whatsapp", "send_whatsapp", {"recipient": recip, "message": msg_body}, res, f"I couldn't find {recip} in WhatsApp contacts."
 
     if any(sep in low for sep in (",", ";", " and ", " then ")):
         return None

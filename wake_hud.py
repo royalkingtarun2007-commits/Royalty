@@ -54,6 +54,7 @@ _ORB_CACHE_FILE = os.path.join(BASE_DIR, "orb_sprites_v5.pkl")
 _VOSK_MODEL_DIR = os.path.join(BASE_DIR, "models", "vosk-small-en")
 
 # Strict offline Vosk grammar (rejects normal chatter into '[unk]')
+# NOTE: No bare single-word 'royalty' — small models falsely align 'really'/'already'/'reality' to it!
 VOSK_GRAMMAR = [
     "arise",
     "hey arise",
@@ -75,7 +76,6 @@ VOSK_GRAMMAR = [
     "show yourself",
     "exit shadow mode",
     "step out of the shadows",
-    "royalty",
     "hey royalty",
     "open royalty",
     "open dashboard",
@@ -195,10 +195,11 @@ def _vosk_extract_keyword(res_json: str, min_conf_arise: float = 0.72, min_conf_
     if parse_open_ui_phrase(joined):
         if avg_conf >= min_conf_arise:
             return "open_ui", avg_conf
-    if "arise" in tokens and len(tokens) <= 3:
-        ac = max((float(w.get("conf", 0.0)) for w in words if w.get("word") == "arise"), default=avg_conf)
-        if ac >= min_conf_arise:
-            return "arise", ac
+    if "arise" in tokens and len(tokens) <= 2:
+        if all(t in ("arise", "hey", "ok", "okay", "royalty", "please") for t in tokens):
+            ac = max((float(w.get("conf", 0.0)) for w in words if w.get("word") == "arise"), default=avg_conf)
+            if ac >= min_conf_arise:
+                return "arise", ac
     if parse_fall_phrase(joined):
         if avg_conf >= min_conf_fall:
             return "fall", avg_conf
@@ -660,6 +661,9 @@ class RoyaltyOrbHUD:
         self.active_until = 0.0
         self._turn_id = 0
         self._last_wake_ts = 0.0
+        self._last_open_ui_ts = 0.0
+        self._busy_turns = 0
+        self._stt_busy = False
         self._caption_hide_at = 0.0
         self._drag_origin = None
         self._drag_moved = False
@@ -1180,37 +1184,52 @@ class RoyaltyOrbHUD:
 
         self.events.put(("state", "busy"))
         self.events.put(("caption", (f"Working: {clean[:54]}...", 0.0)))
+        print(f"[ROYALTY Core] CMD -> {clean[:120]}", flush=True)
+        self._busy_turns += 1
         answer = ""
+        conn_failed = False
         try:
             import requests
-            if self._http_session is None:
-                self._http_session = requests.Session()
-            r = self._http_session.post(
+            r = requests.post(
                 f"{BASE_URL}/api/wake_command",
                 json={"message": clean},
-                timeout=30,
+                timeout=45,
             )
-            data = r.json() if r.ok else {}
-            answer = (data.get("answer") or "").strip()
-        except Exception:
-            answer = ""
+            if r.ok:
+                data = r.json() or {}
+                answer = (data.get("answer") or "").strip()
+            else:
+                print(f"[ROYALTY Core] wake_command HTTP {r.status_code}", flush=True)
+        except Exception as exc:
+            import requests
+            if isinstance(exc, requests.exceptions.ConnectionError):
+                conn_failed = True
+            else:
+                print(f"[ROYALTY Core] wake_command err: {exc}", flush=True)
+                answer = "That command took too long to finish. Try once more."
+        finally:
+            self._busy_turns = max(0, self._busy_turns - 1)
 
         if turn_id != self._turn_id or not self.active_mode or self.stop_event.is_set():
             return
 
-        if not answer:
+        if not answer and conn_failed:
+            self._busy_turns += 1
             try:
                 import main as _main_mod
-                ans, _prov = _main_mod.handle(clean)
+                ans, _prov = _main_mod.handle(clean, voice_mode=True)
                 answer = (ans or "").strip()
             except Exception as exc:
                 answer = f"I hit a local snag: {str(exc)[:60]}"
+            finally:
+                self._busy_turns = max(0, self._busy_turns - 1)
 
         if turn_id != self._turn_id or not self.active_mode or self.stop_event.is_set():
             return
         if not answer:
             answer = "I couldn't process that command clearly."
 
+        self.active_until = time.monotonic() + (180.0 if self.shadow_mode else 45.0)
         self._speak_with_turn(answer, turn_id)
 
     def _load_vosk_recognizer(self):
@@ -1252,7 +1271,10 @@ class RoyaltyOrbHUD:
         hp_state = [0.0, 0.0]
         lp_state = [0.0]
         ambient_samples: deque[float] = deque(maxlen=40)  # ~2.4s rolling room noise history
+        recent_vb_rms: deque[float] = deque(maxlen=28)    # ~1.7s recent vocal-band loudness for wake gating
         ambient_floor = 38.0
+        was_speaking = False
+        was_active = False
 
         pre_chunks = []
         speech_chunks = []
@@ -1261,6 +1283,45 @@ class RoyaltyOrbHUD:
         voiced_chunks = 0
         quiet = 0
         last_cmd_done = 0.0
+
+        def _reset_vad():
+            nonlocal in_speech, hits, voiced_chunks, quiet
+            in_speech = False
+            speech_chunks.clear()
+            pre_chunks.clear()
+            hits = 0
+            voiced_chunks = 0
+            quiet = 0
+
+        def _transcribe_async(wav_bytes: bytes, turn_id: int):
+            nonlocal last_cmd_done
+            try:
+                txt, backend, _ = voice.transcribe_bytes(wav_bytes, prompt=voice.HINT, wake_mode=False)
+            except Exception as exc:
+                print(f"[ROYALTY Core] STT err: {exc}", flush=True)
+                txt, backend = "", "error"
+            finally:
+                self._stt_busy = False
+            txt = (txt or "").strip()
+            if txt:
+                print(f"[ROYALTY Core] STT ({backend}) -> {txt[:120]}", flush=True)
+            if turn_id != self._turn_id or not self.active_mode or self.stop_event.is_set():
+                return
+            if txt:
+                if parse_fall_phrase(txt):
+                    self.events.put(("fall_now", "chime"))
+                    return
+                last_cmd_done = time.monotonic()
+                self.events.put(("caption", (f"Heard: {txt[:56]}", 0.0)))
+                threading.Thread(
+                    target=self._execute_command_async,
+                    args=(txt, turn_id),
+                    daemon=True,
+                    name=f"CoreTurn-{turn_id}",
+                ).start()
+            elif self.active_mode:
+                self.events.put(("state", "listening"))
+                self.events.put(("caption", ("Didn't catch that — Listening...", 2.5)))
 
         while not self.stop_event.is_set():
             try:
@@ -1272,100 +1333,114 @@ class RoyaltyOrbHUD:
                         arr = data.reshape(-1).copy()
                         pcm_bytes = arr.tobytes()
 
+                        # Flush Vosk decoder cleanly after speaker output or wake/sleep transitions
+                        is_spk = self.speaking_ev.is_set()
+                        is_act = self.active_mode
+                        if rec is not None and ((was_speaking and not is_spk) or (was_active != is_act)):
+                            try:
+                                rec.Reset()
+                            except Exception:
+                                pass
+                        was_speaking = is_spk
+                        was_active = is_act
+
                         # Always compute vocal-band RMS (220Hz-3400Hz) for adaptive noise rejection
                         vb = _voice_band_chunk(arr, hp_state, lp_state, sample_rate=sample_rate)
                         rms = float(np.sqrt(np.mean(vb ** 2)))
-                        if (not in_speech) and (not self.speaking_ev.is_set()):
+                        if not is_spk:
+                            recent_vb_rms.append(rms)
+                        if (not in_speech) and (not is_spk):
                             ambient_samples.append(rms)
                             if len(ambient_samples) >= 5:
                                 s_amb = sorted(ambient_samples)
                                 ambient_floor = max(18.0, min(160.0, s_amb[len(s_amb) // 3]))
 
-                        # 1. Always feed 100% LOCAL offline Vosk for instant "Arise" / "Fall" / "Shadows"
-                        if rec is not None and (self.passive_arise or self.active_mode):
+                        # 1. Feed 100% LOCAL offline Vosk for strict "Arise" / "Fall" / "Shadows"
+                        #    NO PartialResult "fall" trigger — eliminates accidental mid-sentence closures!
+                        if rec is not None and (self.passive_arise or is_act):
                             kw = None
+                            kw_conf = 0.0
                             if rec.AcceptWaveform(pcm_bytes):
                                 res_str = rec.Result()
-                                if self.speaking_ev.is_set():
-                                    kw, _ = _vosk_extract_keyword(res_str, min_conf_arise=0.96, min_conf_fall=0.90)
-                                elif self.active_mode:
-                                    kw, _ = _vosk_extract_keyword(res_str, min_conf_arise=0.92, min_conf_fall=0.76)
+                                if is_spk:
+                                    kw, kw_conf = _vosk_extract_keyword(res_str, min_conf_arise=0.97, min_conf_fall=0.95)
+                                elif is_act:
+                                    kw, kw_conf = _vosk_extract_keyword(res_str, min_conf_arise=0.94, min_conf_fall=0.88)
                                 else:
-                                    kw, _ = _vosk_extract_keyword(res_str, min_conf_arise=0.78, min_conf_fall=0.96)
-                            else:
-                                if self.active_mode and not self.speaking_ev.is_set():
+                                    kw, kw_conf = _vosk_extract_keyword(res_str, min_conf_arise=0.88, min_conf_fall=0.97)
+
+                            recent_peak = max(recent_vb_rms) if recent_vb_rms else rms
+                            wake_loud_ok = recent_peak >= max(58.0, ambient_floor * 2.15)
+
+                            if kw == "open_ui" and not is_spk and wake_loud_ok and kw_conf >= 0.90:
+                                now_ui = time.monotonic()
+                                if (now_ui - self._last_open_ui_ts) > 5.0:
+                                    self._last_open_ui_ts = now_ui
+                                    print(f"[ROYALTY Core] OPEN_UI (conf={kw_conf:.2f}, peak={recent_peak:.0f})", flush=True)
                                     try:
-                                        p_txt = (json.loads(rec.PartialResult() or "{}").get("partial") or "").strip().lower()
-                                        if p_txt in ("fall", "royalty fall", "go to sleep", "disappear"):
-                                            rec.Reset()
-                                            kw = "fall"
+                                        rec.Reset()
                                     except Exception:
                                         pass
-
-                            if kw == "open_ui":
-                                in_speech = False
-                                speech_chunks.clear()
-                                pre_chunks.clear()
-                                hits = 0
-                                voiced_chunks = 0
-                                quiet = 0
-                                self.events.put(("open_ui", ""))
-                                continue
-                            elif kw == "arise" and not self.active_mode:
+                                    _reset_vad()
+                                    self.events.put(("open_ui", ""))
+                                    continue
+                            elif kw == "arise" and not is_act and wake_loud_ok:
                                 now_w = time.monotonic()
-                                if (now_w - self._last_wake_ts) > 1.2:
+                                if (now_w - self._last_wake_ts) > 1.8:
                                     self._last_wake_ts = now_w
-                                    in_speech = False
-                                    speech_chunks.clear()
-                                    pre_chunks.clear()
-                                    hits = 0
-                                    voiced_chunks = 0
-                                    quiet = 0
+                                    print(f"[ROYALTY Core] WAKE arise (conf={kw_conf:.2f}, peak={recent_peak:.0f}, floor={ambient_floor:.0f})", flush=True)
+                                    try:
+                                        rec.Reset()
+                                    except Exception:
+                                        pass
+                                    _reset_vad()
                                     self.events.put(("wake_now", ""))
                                 continue
-                            elif kw == "fall" and self.active_mode:
-                                in_speech = False
-                                speech_chunks.clear()
-                                pre_chunks.clear()
-                                hits = 0
-                                voiced_chunks = 0
-                                quiet = 0
+                            elif kw == "fall" and is_act:
+                                print(f"[ROYALTY Core] FALL (conf={kw_conf:.2f})", flush=True)
+                                try:
+                                    rec.Reset()
+                                except Exception:
+                                    pass
+                                _reset_vad()
                                 self.events.put(("fall_now", "chime"))
                                 continue
-                            elif kw == "shadow" and self.active_mode:
+                            elif kw == "shadow" and is_act:
                                 self.events.put(("shadow_now", ""))
                                 continue
-                            elif kw == "invisible" and self.active_mode:
+                            elif kw == "invisible" and is_act:
                                 self.events.put(("invisible_now", ""))
                                 continue
-                            elif kw == "reveal" and self.active_mode:
+                            elif kw == "reveal" and is_act:
                                 self.events.put(("reveal_now", ""))
                                 continue
 
-                        # 2. Only run command VAD & Groq Whisper when AWAKE and NOT speaking!
-                        if not self.active_mode or self.speaking_ev.is_set():
-                            in_speech = False
-                            speech_chunks.clear()
-                            pre_chunks.clear()
-                            hits = 0
-                            voiced_chunks = 0
-                            quiet = 0
+                        # 2. Only run command VAD & Whisper when AWAKE, NOT speaking, and NOT busy!
+                        if not is_act or is_spk or self._stt_busy:
+                            _reset_vad()
                             continue
 
                         if self.active_until and time.monotonic() > self.active_until:
-                            self.events.put(("fall_now", ""))
+                            if self._busy_turns > 0:
+                                self.active_until = time.monotonic() + 30.0
+                            else:
+                                self.events.put(("fall_now", ""))
+                                continue
+
+                        if self._busy_turns > 0:
+                            _reset_vad()
                             continue
 
-                        if (time.monotonic() - last_cmd_done) < 0.25:
+                        if (time.monotonic() - last_cmd_done) < 0.22:
                             continue
 
                         # Adaptive vocal-band threshold rejects background TV/chatter while catching your voice
-                        thresh = max(56.0, min(280.0, ambient_floor * 2.55))
-                        hold = thresh * 0.58
+                        thresh = max(56.0, min(280.0, ambient_floor * 2.45))
+                        hold = thresh * 0.56
 
                         if not in_speech:
                             pre_chunks.append(arr)
-                            if len(pre_chunks) > 5:
+                            if len(pre_chunks) > 8:  # ~480ms pre-roll preserves opening syllable
                                 pre_chunks.pop(0)
                             if rms >= thresh * 1.45:
                                 hits += 2
@@ -1379,7 +1454,7 @@ class RoyaltyOrbHUD:
                                 voiced_chunks = hits
                                 speech_chunks = list(pre_chunks)
                                 pre_chunks.clear()
-                                self.active_until = time.monotonic() + (180.0 if self.shadow_mode else 40.0)
+                                self.active_until = time.monotonic() + (180.0 if self.shadow_mode else 45.0)
                                 self.events.put(("caption", ("Hearing you...", 0.0)))
                         else:
                             speech_chunks.append(arr)
@@ -1388,17 +1463,13 @@ class RoyaltyOrbHUD:
                                 voiced_chunks += 1
                             else:
                                 quiet += 1
-                            max_clip_chunks = int(9.0 * 1000 / chunk_ms)
-                            if quiet >= 5 or len(speech_chunks) >= max_clip_chunks:  # ~300ms crisp turn end
+                            max_clip_chunks = int(14.0 * 1000 / chunk_ms)
+                            if quiet >= 13 or len(speech_chunks) >= max_clip_chunks:  # ~780ms natural pause, never chops mid-command!
                                 pcm = np.concatenate(speech_chunks)
                                 v_cnt = voiced_chunks
-                                speech_chunks.clear()
-                                in_speech = False
-                                hits = 0
-                                voiced_chunks = 0
-                                quiet = 0
+                                _reset_vad()
 
-                                if v_cnt < 3:
+                                if v_cnt < 4:
                                     continue
 
                                 buf = io.BytesIO()
@@ -1410,38 +1481,23 @@ class RoyaltyOrbHUD:
                                 norm_wav, secs, peak_rms = voice.active_rms_and_normalize_bytes(
                                     buf.getvalue(), trim_silence=True
                                 )
-                                min_peak = max(54.0, ambient_floor * 2.0)
-                                if secs < 0.28 or peak_rms < min_peak:
+                                min_peak = max(54.0, ambient_floor * 1.95)
+                                if secs < 0.30 or peak_rms < min_peak:
                                     if self.active_mode:
                                         self.events.put(("caption", ("Listening... (say 'Fall' to hide)", 0.0)))
                                     continue
 
                                 my_turn = self._turn_id
+                                self._stt_busy = True
                                 self.active_until = time.monotonic() + (180.0 if self.shadow_mode else 45.0)
                                 self.events.put(("state", "busy"))
                                 self.events.put(("caption", ("Understanding...", 0.0)))
-                                try:
-                                    txt, _, _ = voice.transcribe_bytes(norm_wav, prompt=voice.HINT, wake_mode=False)
-                                except Exception:
-                                    txt = ""
-                                txt = (txt or "").strip()
-                                if my_turn != self._turn_id or not self.active_mode:
-                                    continue
-                                if txt:
-                                    if parse_fall_phrase(txt):
-                                        self.events.put(("fall_now", "chime"))
-                                        continue
-                                    last_cmd_done = time.monotonic()
-                                    self.events.put(("caption", (f"Heard: {txt[:56]}", 0.0)))
-                                    threading.Thread(
-                                        target=self._execute_command_async,
-                                        args=(txt, my_turn),
-                                        daemon=True,
-                                        name=f"CoreTurn-{my_turn}",
-                                    ).start()
-                                elif self.active_mode:
-                                    self.events.put(("state", "listening"))
-                                    self.events.put(("caption", ("Didn't catch that — Listening...", 2.5)))
+                                threading.Thread(
+                                    target=_transcribe_async,
+                                    args=(norm_wav, my_turn),
+                                    daemon=True,
+                                    name=f"CoreSTT-{my_turn}",
+                                ).start()
             except Exception as exc:
                 print(f"[ROYALTY Core mic warn] {exc}", flush=True)
                 time.sleep(1.0)

@@ -364,14 +364,16 @@ def _transcribe_gemini_bytes(wav_bytes, prompt=None):
 
 
 def transcribe_bytes(wav_bytes, prompt=None, wake_mode=False):
-    """Transcribe in-memory WAV bytes using Groq Whisper -> Gemini Flash -> offline fallback."""
+    """Transcribe in-memory WAV bytes using Groq Whisper -> Gemini Flash -> offline fallback.
+    If Groq Whisper succeeds (HTTP 200) and filters silence/noise as empty, return empty immediately
+    instead of stalling 10-15s on Gemini Audio + offline Whisper CPU hallucinations."""
     errors = []
     if os.environ.get("GROQ_API_KEY", "").strip():
         try:
             text, secs = _transcribe_cloud_bytes(wav_bytes, prompt=prompt, wake_mode=wake_mode)
             if text:
                 return text, "groq-whisper", secs
-            errors.append("groq-whisper: empty transcript")
+            return "", "groq-whisper-filtered", secs
         except Exception as e:
             errors.append(f"groq-whisper: {e}")
     else:
@@ -881,43 +883,54 @@ def _chunk_speech_smooth(text: str, target_chars: int = 360) -> list[str]:
 
 
 def _speak_edge(text, gen: int | None = None):
-    """Synthesize smoothly via warm persistent Edge connector into RAM (zero sentence gaps/stumbles)."""
+    """Synthesize smoothly via warm persistent Edge connector into RAM with fast backup voice failover."""
+    voice_chain = [EDGE_VOICE]
+    if EDGE_VOICE != "en-US-ChristopherNeural":
+        voice_chain.append("en-US-ChristopherNeural")
+
     chunks = _chunk_speech_smooth(text, target_chars=380)
-    if len(chunks) == 1:
-        if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
-            return
-        data = synthesize_edge_sync(chunks[0], EDGE_VOICE, EDGE_RATE)
-        if not data:
-            raise RuntimeError("Empty Edge TTS audio")
-        _play_mp3_bytes(data, gen=gen)
-        return
-
-    ready: queue.Queue = queue.Queue()
-
-    def _prefetch():
+    last_err = None
+    for v_try in voice_chain:
         try:
-            for ch in chunks:
+            if len(chunks) == 1:
                 if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
-                    break
-                data = synthesize_edge_sync(ch, EDGE_VOICE, EDGE_RATE)
+                    return
+                data = synthesize_edge_sync(chunks[0], v_try, EDGE_RATE)
                 if not data:
-                    raise RuntimeError("Empty Edge TTS chunk")
-                ready.put(data)
-        except Exception as e:
-            ready.put(e)
-        finally:
-            ready.put(None)
+                    raise RuntimeError(f"Empty Edge TTS audio ({v_try})")
+                _play_mp3_bytes(data, gen=gen)
+                return
 
-    threading.Thread(target=_prefetch, daemon=True, name="royalty-tts-prefetch").start()
-    while True:
-        item = ready.get()
-        if item is None:
-            return
-        if isinstance(item, Exception):
-            raise item
-        if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
-            return
-        _play_mp3_bytes(item, gen=gen)
+            ready: queue.Queue = queue.Queue()
+
+            def _prefetch(vn=v_try):
+                try:
+                    for ch in chunks:
+                        if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+                            break
+                        data = synthesize_edge_sync(ch, vn, EDGE_RATE)
+                        if not data:
+                            raise RuntimeError(f"Empty Edge TTS chunk ({vn})")
+                        ready.put(data)
+                except Exception as e:
+                    ready.put(e)
+                finally:
+                    ready.put(None)
+
+            threading.Thread(target=_prefetch, daemon=True, name="royalty-tts-prefetch").start()
+            while True:
+                item = ready.get()
+                if item is None:
+                    return
+                if isinstance(item, Exception):
+                    raise item
+                if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+                    return
+                _play_mp3_bytes(item, gen=gen)
+        except Exception as e:
+            last_err = e
+            continue
+    raise last_err or RuntimeError("Edge TTS unavailable")
 
 
 def _speak_offline(text, gen: int | None = None):
@@ -1021,8 +1034,13 @@ def _speak_gemini_stream(text: str, gen: int | None = None, on_audio_start=None)
             errors.append(f"{mdl}: empty audio")
         except Exception as e:
             msg = str(e)
+            low_msg = msg.lower()
             if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-                _GEMINI_TTS_COOLDOWN[mdl] = time.time() + 45.0
+                # Daily/free-tier quota exhaustion wastes >1s/turn if retried every 45s — cool down 10 min
+                if any(tok in low_msg for tok in ("quota", "free_tier", "per day", "limit: 0")):
+                    _GEMINI_TTS_COOLDOWN[mdl] = time.time() + 600.0
+                else:
+                    _GEMINI_TTS_COOLDOWN[mdl] = time.time() + 90.0
             elif "404" in msg or "NOT_FOUND" in msg:
                 _GEMINI_TTS_COOLDOWN[mdl] = time.time() + 600.0
             errors.append(f"{mdl}: {msg[:100]}")
