@@ -489,7 +489,7 @@ def run_service():
             checked=lambda item: setup_startup.get_status().get("installed", False),
         ),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Quit ROYALTY (Turn Off All)", _quit_service),
+        pystray.MenuItem("Quit ROYALTY (Turn Off All)", lambda icon, item: _quit_service(icon, item, source="tray")),
     )
 
     _tray_icon = pystray.Icon(
