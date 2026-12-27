@@ -31,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 STT_MODEL = "whisper-large-v3-turbo"
 GEMINI_VOICES = ("Neno", "Arlo", "Finn", "Gero")
-GEMINI_TTS_MODELS = ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts")
+GEMINI_TTS_MODELS = ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts")
 _GEMINI_LEGACY_MAP = {"Neno": "Orus", "Arlo": "Puck", "Finn": "Fenrir", "Gero": "Charon"}
 _GEMINI_TTS_COOLDOWN: dict[str, float] = {}
 _GENAI_CLIENT = None

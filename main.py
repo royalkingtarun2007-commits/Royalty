@@ -391,28 +391,31 @@ def handle(user_text, voice_mode=False):
     tools_log = []
     turn = [{"role": "user", "content": user_text}]
     turn_provider = evolution_tool.best_provider_for(task)
-    sys_prompt = _build_system()
     if voice_mode:
-        sys_prompt += (
-            "\n\nVOICE MODE: Execute the requested tool(s) right away. Reply aloud clearly and briefly "
-            "(1-3 natural spoken sentences, no markdown tables, no raw URLs, no bullet symbols)."
-        )
-    max_tok = 520 if voice_mode else (1500 if task in ("analysis", "best") else 1000)
+        sys_prompt = _build_live_system() + "\nReply aloud concisely (1-2 plain sentences, no markdown/URLs). Pronounce name as Tharun if used."
+        use_tools = LIVE_TOOLS
+        keep_n = 3
+        max_tok = 420
+    else:
+        sys_prompt = _build_system()
+        use_tools = TOOLS
+        keep_n = KEEP_TURNS
+        max_tok = 1500 if task in ("analysis", "best") else 1000
 
     for _ in range(MAX_STEPS):
-        history = [m for t in turns[-KEEP_TURNS:] for m in t]
+        history = [m for t in turns[-keep_n:] for m in t]
         messages = [{"role": "system", "content": sys_prompt}] + history + turn
         try:
-            result = chat(messages, tools=TOOLS, task=task, max_tokens=max_tok, prefer_provider=turn_provider)
+            result = chat(messages, tools=use_tools, task=task, max_tokens=max_tok, prefer_provider=turn_provider)
         except RuntimeError:
             # Mid-turn resilience: trim older history & flatten foreign tool turns so another model family continues!
-            short_hist = [m for t in turns[-(KEEP_TURNS // 2):] for m in t]
+            short_hist = [m for t in turns[-2:] for m in t]
             retry_turn = router._flatten_tool_turns(turn) if hasattr(router, "_flatten_tool_turns") else turn
             messages_retry = [{"role": "system", "content": sys_prompt}] + short_hist + retry_turn
             exclude = (turn_provider,) if turn_provider else ()
             fallback_task = "simple" if task == "live" else task
             result = chat(
-                messages_retry, tools=TOOLS, task=fallback_task, max_tokens=max_tok,
+                messages_retry, tools=use_tools, task=fallback_task, max_tokens=max_tok,
                 prefer_provider=None, exclude_providers=exclude,
             )
         turn_provider = result["provider"]

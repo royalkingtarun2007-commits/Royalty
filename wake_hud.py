@@ -75,6 +75,11 @@ VOSK_GRAMMAR = [
     "show yourself",
     "exit shadow mode",
     "step out of the shadows",
+    "royalty",
+    "hey royalty",
+    "open royalty",
+    "open dashboard",
+    "main dashboard",
     "[unk]",
 ]
 
@@ -85,7 +90,7 @@ _WAKE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _OPEN_UI_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:open|show|launch|bring\s+up|display)\s+(?:the\s+)?(?:main\s+)?(?:royalty\s+)?(?:main\s+interface|web\s+interface|interface|dashboard|full\s*screen|main\s+window|royalty(?:\s+(?:ui|app|window|interface|dashboard))?)\s*[.!?]*$",
+    r"^\s*(?:please\s+|hey\s+|ok\s+|okay\s+)?(?:(?:open|show|launch|bring\s+up|display)\s+(?:the\s+)?(?:main\s+)?(?:royalty\s+)?(?:main\s+interface|web\s+interface|interface|dashboard|full\s*screen|main\s+window|royalty(?:\s+(?:ui|app|window|interface|dashboard))?)|royalty|(?:main\s+)?dashboard)\s*[.!?]*$",
     re.IGNORECASE,
 )
 _FALL_RE = re.compile(
@@ -187,6 +192,9 @@ def _vosk_extract_keyword(res_json: str, min_conf_arise: float = 0.72, min_conf_
     if not tokens:
         return None, 0.0
     joined = " ".join(tokens)
+    if parse_open_ui_phrase(joined):
+        if avg_conf >= min_conf_arise:
+            return "open_ui", avg_conf
     if "arise" in tokens and len(tokens) <= 3:
         ac = max((float(w.get("conf", 0.0)) for w in words if w.get("word") == "arise"), default=avg_conf)
         if ac >= min_conf_arise:
@@ -630,6 +638,7 @@ class RoyaltyOrbHUD:
     ORB_SIZE = 220
 
     def __init__(self):
+        self._http_session = None
         self.events: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
         self.speaking_ev = threading.Event()
@@ -1168,11 +1177,12 @@ class RoyaltyOrbHUD:
         answer = ""
         try:
             import requests
-
-            r = requests.post(
+            if self._http_session is None:
+                self._http_session = requests.Session()
+            r = self._http_session.post(
                 f"{BASE_URL}/api/wake_command",
                 json={"message": clean},
-                timeout=60,
+                timeout=30,
             )
             data = r.json() if r.ok else {}
             answer = (data.get("answer") or "").strip()
@@ -1286,7 +1296,16 @@ class RoyaltyOrbHUD:
                                     except Exception:
                                         pass
 
-                            if kw == "arise" and not self.active_mode:
+                            if kw == "open_ui":
+                                in_speech = False
+                                speech_chunks.clear()
+                                pre_chunks.clear()
+                                hits = 0
+                                voiced_chunks = 0
+                                quiet = 0
+                                self.events.put(("open_ui", ""))
+                                continue
+                            elif kw == "arise" and not self.active_mode:
                                 now_w = time.monotonic()
                                 if (now_w - self._last_wake_ts) > 1.2:
                                     self._last_wake_ts = now_w

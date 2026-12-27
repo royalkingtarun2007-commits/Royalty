@@ -970,7 +970,20 @@ def _try_fast_command(raw_text: str, cfg: dict):
     if not low or any(sep in low for sep in (",", ";", " and ", " then ")):
         return None
 
-    # 0. Instant local time / date (0ms)
+    # 0. Instant local time / date / main dashboard (0ms)
+    if low in ("royalty", "dashboard", "main dashboard", "open dashboard", "open main dashboard", "open royalty", "open main interface", "main interface", "show dashboard", "show royalty"):
+        def _open_dash_bg():
+            try:
+                import royalty_service as _rs
+                _rs.open_royalty_window(fullscreen=True, query_param="awakened=1")
+            except Exception:
+                try:
+                    import webbrowser
+                    webbrowser.open("http://127.0.0.1:8000")
+                except Exception:
+                    pass
+        threading.Thread(target=_open_dash_bg, daemon=True).start()
+        return "open_ui", "open_dashboard", {}, {"status": "ok"}, "Opening the ROYALTY dashboard."
     if low in ("time", "what time is it", "what's the time", "whats the time", "current time", "tell me the time"):
         now_s = datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
         return "time", "local_clock", {}, {"status": "ok", "time": now_s}, f"It's {now_s}."

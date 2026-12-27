@@ -66,22 +66,22 @@ def _env_int(name, default):
 # NOTE: model names change often. A 404 in router.log means the model name is out of date.
 PROVIDERS = [
     # ---- active immediately with GEMINI_API_KEY + GROQ_API_KEY (+ COHERE_API_KEY backup) ----
-    {"name": "groq-qwen", "family": "qwen", "enabled": True, "key": "GROQ_API_KEY",
-     "base": "https://api.groq.com/openai/v1",
-     "model": "qwen/qwen3.8-27b",
-     "priority": {"live": 0.15, "simple": 0.35, "analysis": 3.5, "review": 2.0}, "max_chars": 48000},
     {"name": "gemini", "family": "google", "enabled": True, "key": "GEMINI_API_KEY",
      "base": "https://generativelanguage.googleapis.com/v1beta/openai",
      "model": "gemini-3.5-flash-lite",
-     "priority": {"live": 0.45, "simple": 0.55, "analysis": 1.0, "review": 5, "best": 3}, "max_chars": 400000},
+     "priority": {"live": 0.25, "simple": 0.40, "analysis": 1.0, "review": 5, "best": 3}, "max_chars": 400000},
+    {"name": "groq-qwen", "family": "qwen", "enabled": True, "key": "GROQ_API_KEY",
+     "base": "https://api.groq.com/openai/v1",
+     "model": "qwen/qwen3.8-27b",
+     "priority": {"live": 0.45, "simple": 0.50, "analysis": 3.5, "review": 2.0}, "max_chars": 18000},
     {"name": "groq-fast", "family": "openai", "enabled": True, "key": "GROQ_API_KEY",
      "base": "https://api.groq.com/openai/v1",
      "model": "openai/gpt-oss-20b",
-     "priority": {"live": 0.95, "simple": 1.0, "analysis": 6}, "max_chars": 48000},
+     "priority": {"live": 0.65, "simple": 0.85, "analysis": 6}, "max_chars": 48000},
     {"name": "groq", "family": "openai", "enabled": True, "key": "GROQ_API_KEY",
      "base": "https://api.groq.com/openai/v1",
      "model": "openai/gpt-oss-120b",
-     "priority": {"live": 1.6, "simple": 1.5, "analysis": 7.5, "review": 4}, "max_chars": 48000},
+     "priority": {"live": 1.5, "simple": 1.4, "analysis": 7.5, "review": 4}, "max_chars": 48000},
     {"name": "gemini-flash", "family": "google", "enabled": True, "key": "GEMINI_API_KEY",
      "base": "https://generativelanguage.googleapis.com/v1beta/openai",
      "model": "gemini-3.5-flash",
@@ -433,7 +433,7 @@ def _handle_http_error(p, r, reasons):
         _record_stats(p["name"], error=f"429 rate limited ({wait:.0f}s)")
         _log(f"{p['name']} rate limited, cooldown {wait:.0f}s")
     elif r.status_code == 413:
-        cooldown_until[p["name"]] = time.time() + 45
+        cooldown_until[p["name"]] = time.time() + 180
         reasons.append(f"{p['name']}: payload/TPM limit (413)")
         _record_stats(p["name"], error="413 payload limit")
         _log(f"{p['name']} error 413 (switching to next provider): {r.text[:150]}")
