@@ -967,7 +967,23 @@ def _try_fast_command(raw_text: str, cfg: dict):
     ).strip()
     clean = re.sub(r"^tell\s+me\s+(?=what\b)", "", clean, flags=re.IGNORECASE).strip()
     low = clean.lower()
-    if not low or any(sep in low for sep in (",", ";", " and ", " then ")):
+    if not low:
+        return None
+
+    # 0. Instant 'open youtube and play ...' / 'play <song>' (MUST run before comma/'and' skip!)
+    m_ytplay = re.match(
+        r"^(?:open\s+youtube\s+and\s+)?(?:play(?:\s+on\s+youtube)?|youtube\s+play)\s+(.+)$",
+        clean, flags=re.IGNORECASE,
+    )
+    if m_ytplay and cfg.get("desktop_control_enabled", True) and low not in ("play music", "resume music"):
+        raw_song = re.sub(r"\s+on\s+youtube$", "", m_ytplay.group(1).strip(), flags=re.IGNORECASE).strip()
+        if raw_song.lower() in ("a song", "some song", "something", "something random", "a random song", "random song", "any song", "songs", "music"):
+            raw_song = "trending chill hits playlist"
+        res = desktop_tool.browser_action("youtube_play", raw_song)
+        if res.get("status") == "ok":
+            return "youtube_play", "browser_action", {"action": "youtube_play", "query_or_url": raw_song}, res, f"Playing {raw_song} on YouTube."
+
+    if any(sep in low for sep in (",", ";", " and ", " then ")):
         return None
 
     # 0. Instant local time / date / main dashboard (0ms)
@@ -1241,8 +1257,16 @@ def _try_fast_command(raw_text: str, cfg: dict):
     m_open = re.match(r"^(?:open|launch|go to|switch to)\s+(.+)$", low)
     if m_open:
         tgt = m_open.group(1).strip()
-        url_key = system_tool.resolve_alias_key(tgt, system_tool.URL_ALIASES, cutoff=0.78)
-        app_key = None if url_key else system_tool.resolve_alias_key(tgt, system_tool.APP_ALIASES, cutoff=0.76)
+        if tgt in system_tool.APP_ALIASES:
+            res = system_tool.open_app_or_url(tgt)
+            if res.get("status") == "ok":
+                return "open", "open_app_or_url", {"target": tgt}, res, f"Opened {res.get('switched_to') or tgt}."
+        if tgt in system_tool.URL_ALIASES:
+            url_key = tgt
+            app_key = None
+        else:
+            url_key = system_tool.resolve_alias_key(tgt, system_tool.URL_ALIASES, cutoff=0.82)
+            app_key = None if url_key else system_tool.resolve_alias_key(tgt, system_tool.APP_ALIASES, cutoff=0.76)
         if url_key:
             if cfg.get("desktop_control_enabled", True):
                 existing = desktop_tool.focus_tab_if_open(url_key)

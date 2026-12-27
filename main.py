@@ -392,10 +392,10 @@ def handle(user_text, voice_mode=False):
     turn = [{"role": "user", "content": user_text}]
     turn_provider = evolution_tool.best_provider_for(task)
     if voice_mode:
-        sys_prompt = _build_live_system() + "\nReply aloud concisely (1-2 plain sentences, no markdown/URLs). Pronounce name as Tharun if used."
+        sys_prompt = _build_live_system() + "\nReply aloud concisely (1-2 plain sentences, no markdown/URLs). Pronounce name as Tharun if used. Never pass 'ROYALTY' as a WhatsApp contact."
         use_tools = LIVE_TOOLS
         keep_n = 3
-        max_tok = 420
+        max_tok = 650
     else:
         sys_prompt = _build_system()
         use_tools = TOOLS

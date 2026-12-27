@@ -577,6 +577,12 @@ def _prewarm_voice_conn():
         voice._stt_session()
         voice._get_genai_client()
         voice._get_edge_runner()
+        # Warm PortAudio output device once so first Neno reply starts in <0.9s instead of ~6s
+        import sounddevice as sd
+        st = sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16", blocksize=0)
+        st.start()
+        st.stop()
+        st.close()
     except Exception:
         pass
 

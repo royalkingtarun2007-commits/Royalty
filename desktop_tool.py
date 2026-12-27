@@ -1019,15 +1019,29 @@ def window_action(action="list", target="", **_):
     matched_title = ""
     q = (target or "").strip().lower()
     if q:
-        for w in wins:
-            if q in w["title"].lower() or q in (w["process"] or "").lower():
-                hwnd = w["hwnd"]
-                matched_title = w["title"]
+        q_clean = re.sub(r"^\(\d+\)\s+", "", q)
+        q_core = re.sub(r"\s*-\s*(?:google chrome|microsoft edge|mozilla firefox|brave)$", "", q_clean).strip()
+        for cand_q in (q, q_clean, q_core):
+            if not cand_q:
+                continue
+            for w in wins:
+                if cand_q in w["title"].lower() or cand_q in (w["process"] or "").lower():
+                    hwnd = w["hwnd"]
+                    matched_title = w["title"]
+                    break
+            if hwnd:
                 break
         if not hwnd:
-            hwnd_f, title_f = system_tool._find_matching_window(q)
+            hwnd_f, title_f = system_tool._find_matching_window(q_core or q)
             if hwnd_f:
                 hwnd, matched_title = hwnd_f, title_f
+        if not hwnd and any(b in q for b in ("google chrome", "microsoft edge", "mozilla firefox", "brave")):
+            for b in ("chrome", "msedge", "firefox", "brave"):
+                if b.replace("msedge", "microsoft edge") in q or b in q:
+                    hwnd_f, title_f = system_tool._find_matching_window(b)
+                    if hwnd_f:
+                        hwnd, matched_title = hwnd_f, title_f
+                        break
         if not hwnd:
             return {"status": "error", "error": f"No open window matching '{target}'."}
     else:
@@ -1230,14 +1244,50 @@ def _open_or_reuse_tab(url: str):
     return switched, deduped, False
 
 
+def _resolve_youtube_first_video(query: str) -> str:
+    """Resolve the first REAL live YouTube videoId from search HTML (<0.4s, zero hallucinated dead links)."""
+    search_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(query)}"
+    try:
+        import requests
+        r = requests.get(
+            search_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"},
+            timeout=5,
+        )
+        if r.ok:
+            ids = re.findall(r'"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"', r.text)
+            if not ids:
+                ids = re.findall(r'"videoId":"([a-zA-Z0-9_-]{11})"', r.text)
+            if ids:
+                return f"https://www.youtube.com/watch?v={ids[0]}&autoplay=1"
+    except Exception:
+        pass
+    return search_url
+
+
 def browser_action(action="open_url", query_or_url="", **_):
-    """Open URLs, search Google/YouTube, list/switch/open/close tabs, refresh, scroll, or find in the desktop browser."""
+    """Open URLs, search Google/YouTube, play real YouTube videos, list/switch/open/close tabs, refresh, scroll, or find."""
     global _LAST_NEW_TAB_AT
     blocked = _guard_enabled()
     if blocked:
         return blocked
     act = (action or "open_url").strip().lower()
     q = (query_or_url or "").strip()
+
+    # Friendly action aliases so LLMs never waste 10 retries on 'open' / 'search' / 'play'
+    if act in ("open", "navigate", "go", "visit", "goto"):
+        act = "open_url"
+    elif act == "search":
+        act = "youtube_search" if "youtube" in q.lower() else "google_search"
+    elif act in ("play", "play_youtube", "youtube_play", "play_song", "play_video"):
+        act = "youtube_play"
+
+    if act == "youtube_play":
+        play_q = q or "chill lofi beats"
+        url = _resolve_youtube_first_video(play_q)
+        switched, deduped, reused = _open_or_reuse_tab(url)
+        _log("browser_youtube_play", {"query": play_q, "url": url, "deduped": deduped})
+        return {"status": "ok", "action": "youtube_play", "query": play_q, "url": url, "browser": switched or "default", "already_opened": deduped}
 
     if act == "open_url":
         if not q:

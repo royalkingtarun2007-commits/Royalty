@@ -74,7 +74,7 @@ LIVE_GREETING = "I am at your command, my king. What can I do for you?"
 MIN_RMS = 85.0
 MIN_SECONDS = 0.28
 MAX_SPEECH_CHARS = 2400
-HINT = "Natural spoken English conversation with ROYALTY, WhatsApp, and laptop commands."
+HINT = ""
 
 _local_whisper_model = None
 _STT_SESSION_LOCK = threading.Lock()
@@ -191,18 +191,21 @@ def _transcribe_cloud_bytes(wav_bytes, prompt=None, wake_mode=False):
     if not key:
         raise RuntimeError("GROQ_API_KEY not set")
     start = time.time()
-    use_prompt = (prompt or HINT or "").strip() or HINT
+    use_prompt = (prompt if prompt is not None else HINT) or ""
+    use_prompt = use_prompt.strip()
+    data_form = {
+        "model": STT_MODEL,
+        "language": "en",
+        "temperature": "0",
+        "response_format": "verbose_json",
+    }
+    if use_prompt:
+        data_form["prompt"] = use_prompt
     r = _stt_session().post(
         "https://api.groq.com/openai/v1/audio/transcriptions",
         headers={"Authorization": "Bearer " + key},
         files={"file": ("speech.wav", io.BytesIO(wav_bytes), "audio/wav")},
-        data={
-            "model": STT_MODEL,
-            "language": "en",
-            "temperature": "0",
-            "prompt": use_prompt,
-            "response_format": "verbose_json",
-        },
+        data=data_form,
         timeout=(3.0, 9.0),
     )
     if r.status_code != 200:
@@ -210,6 +213,9 @@ def _transcribe_cloud_bytes(wav_bytes, prompt=None, wake_mode=False):
     payload = r.json()
     text = (payload.get("text") or "").strip()
     secs = round(time.time() - start, 2)
+    # Reject accidental prompt-echo hallucinations from Whisper
+    if text.lower().strip(" .,!?") in ("royalty, whatsapp, and laptop", "natural spoken english conversation with royalty, whatsapp, and laptop commands"):
+        return "", secs
     # Strip bracketed Whisper noise descriptors like [Music] or (sighs)
     if re.fullmatch(r"[\[(][^\])\r\n]{1,40}[\])]\.?", text):
         return "", secs
@@ -295,10 +301,10 @@ def active_rms_and_normalize_bytes(wav_bytes, trim_silence=True):
 
     out_pcm = pcm
     if trim_silence and peak_rms >= 42.0 and len(pcm) > int(rate * 0.5):
-        gate = max(18.0, peak_rms * 0.06)
+        gate = max(14.0, peak_rms * 0.04)
         active = np.where(np.abs(pcm) >= gate)[0]
         if len(active) > 0:
-            pad = int(rate * 0.16)
+            pad = int(rate * 0.24)
             lo = max(0, int(active[0]) - pad)
             hi = min(len(pcm), int(active[-1]) + pad)
             if hi - lo >= int(rate * 0.24):

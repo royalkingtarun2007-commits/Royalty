@@ -703,12 +703,23 @@ def open_app_or_url(target, **_):
     if not raw:
         return {"status": "error", "error": "target cannot be empty"}
 
+    raw_low = re.sub(r"[.!?:]+$", "", raw.lower()).strip()
     low = _strip_target_noise(raw)
     if low == "royalty":
         ok = focus_royalty_window()
         return {"status": "ok" if ok else "error", "opened": "ROYALTY", "kind": "app", "switched_to": "ROYALTY"}
 
-    url_key = resolve_alias_key(raw, URL_ALIASES, cutoff=0.78)
+    # Check raw exact URL alias ('whatsapp web') and exact APP alias ('whatsapp') BEFORE fuzzy matching
+    if raw_low in URL_ALIASES:
+        url_key, app_key = raw_low, None
+    elif low in APP_ALIASES:
+        url_key, app_key = None, low
+    elif low in URL_ALIASES:
+        url_key, app_key = low, None
+    else:
+        url_key = resolve_alias_key(raw, URL_ALIASES, cutoff=0.82)
+        app_key = None if url_key else resolve_alias_key(raw, APP_ALIASES, cutoff=0.76)
+
     if url_key:
         try:
             return _open_url_with_tab_reuse(URL_ALIASES[url_key], url_key)
@@ -722,7 +733,6 @@ def open_app_or_url(target, **_):
         except Exception as e:
             return {"status": "error", "error": str(e)[:200]}
 
-    app_key = resolve_alias_key(raw, APP_ALIASES, cutoff=0.76)
     if app_key:
         cmd = APP_ALIASES[app_key]
         try:
