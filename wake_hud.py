@@ -50,7 +50,7 @@ BASE_URL = f"http://127.0.0.1:{PORT}"
 ORB_UDP_PORT = int(os.environ.get("ROYALTY_ORB_PORT", "8009"))
 SVC_UDP_PORT = int(os.environ.get("ROYALTY_SVC_PORT", "8010"))
 ORB_POS_FILE = os.path.join(BASE_DIR, "orb_state.json")
-_ORB_CACHE_FILE = os.path.join(BASE_DIR, "orb_sprites_v4.pkl")
+_ORB_CACHE_FILE = os.path.join(BASE_DIR, "orb_sprites_v5.pkl")
 _VOSK_MODEL_DIR = os.path.join(BASE_DIR, "models", "vosk-small-en")
 
 # Strict offline Vosk grammar (rejects normal chatter into '[unk]')
@@ -67,6 +67,14 @@ VOSK_GRAMMAR = [
     "stand by",
     "disappear",
     "dismiss",
+    "work in the shadows",
+    "shadow mode",
+    "stealth mode",
+    "go transparent",
+    "go invisible",
+    "show yourself",
+    "exit shadow mode",
+    "step out of the shadows",
     "[unk]",
 ]
 
@@ -83,6 +91,18 @@ _OPEN_UI_RE = re.compile(
 _FALL_RE = re.compile(
     r"^\s*(?:please\s+)?(?:(?:hey|ok|okay|royalty)\s+)?(?:fall(?:\s+(?:back|now|down|asleep|silent))?|go\s+to\s+sleep|sleep(?:\s+now)?|stand\s*by|disappear|dismiss|hide(?:\s+(?:yourself|orb|core))?|stop\s+live|end\s+live|be\s+quiet|shut\s+up)\s*[.!?]*$",
     re.IGNORECASE,
+)
+_SHADOW_ENTER_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:hey|ok|okay|royalty)\s+)?(?:work\s+in\s+(?:the\s+)?shadows?|go\s+into\s+(?:the\s+)?shadows?|into\s+(?:the\s+)?shadows?|enter\s+shadow\s+mode|shadow\s+mode|stealth\s+mode|ghost\s+mode|go\s+transparent|be\s+transparent|turn\s+transparent|become\s+transparent|go\s+translucent|make\s+(?:yourself|it|the\s+(?:orb|core))\s+transparent|fade\s+out)(?:\s+(?:and|then)\s+|\s*[,.:;!\-]\s*)?(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_INVISIBLE_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:hey|ok|okay|royalty)\s+)?(?:go\s+invisible|turn\s+invisible|become\s+invisible|stay\s+invisible|vanish)(?:\s+(?:and|then)\s+|\s*[,.:;!\-]\s*)?(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_SHADOW_EXIT_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:hey|ok|okay|royalty)\s+)?(?:show\s+yourself|step\s+out\s+of\s+(?:the\s+)?shadows?|out\s+of\s+(?:the\s+)?shadows?|exit\s+(?:shadow|stealth|ghost)\s+mode|leave\s+(?:shadow|stealth|ghost)\s+mode|become\s+visible|be\s+visible|normal\s+mode|reveal\s+yourself|full\s+opacity|opaque\s+mode|appear)(?:\s+(?:and|then)\s+|\s*[,.:;!\-]\s*)?(.*)$",
+    re.IGNORECASE | re.DOTALL,
 )
 
 _NOISE_HALLUCINATIONS = {
@@ -121,6 +141,24 @@ def parse_open_ui_phrase(text: str) -> bool:
     return bool(_OPEN_UI_RE.match((text or "").strip()))
 
 
+def parse_shadow_enter_phrase(text: str) -> tuple[bool, str]:
+    """Return (matched, trailing_cmd) for 'work in the shadows' / 'go transparent'."""
+    m = _SHADOW_ENTER_RE.match((text or "").strip())
+    return (True, (m.group(1) or "").strip()) if m else (False, "")
+
+
+def parse_invisible_phrase(text: str) -> tuple[bool, str]:
+    """Return (matched, trailing_cmd) for 'go invisible' / 'vanish' (keeps working at 0% opacity)."""
+    m = _INVISIBLE_RE.match((text or "").strip())
+    return (True, (m.group(1) or "").strip()) if m else (False, "")
+
+
+def parse_shadow_exit_phrase(text: str) -> tuple[bool, str]:
+    """Return (matched, trailing_cmd) for 'show yourself' / 'exit shadow mode'."""
+    m = _SHADOW_EXIT_RE.match((text or "").strip())
+    return (True, (m.group(1) or "").strip()) if m else (False, "")
+
+
 def _is_noise_transcript(text: str) -> bool:
     low = re.sub(r"\s+", " ", (text or "").strip().lower())
     bare = re.sub(r"[.!?,;:]+$", "", low).strip()
@@ -156,6 +194,15 @@ def _vosk_extract_keyword(res_json: str, min_conf_arise: float = 0.72, min_conf_
     if parse_fall_phrase(joined):
         if avg_conf >= min_conf_fall:
             return "fall", avg_conf
+    if parse_shadow_enter_phrase(joined)[0]:
+        if avg_conf >= min_conf_fall:
+            return "shadow", avg_conf
+    if parse_invisible_phrase(joined)[0]:
+        if avg_conf >= min_conf_fall:
+            return "invisible", avg_conf
+    if parse_shadow_exit_phrase(joined)[0]:
+        if avg_conf >= min_conf_arise:
+            return "reveal", avg_conf
     return None, 0.0
 
 
@@ -245,7 +292,7 @@ def _cubic_bezier(p0, p1, p2, p3, n=120):
     )
 
 
-def _stroke_silk_ribbon(size, cx, cy, rad, pts, color_rgb, base_alpha, max_width, blur_px, taper_pow=1.1, peak_u=0.52):
+def _stroke_silk_ribbon(size, cx, cy, rad, pts, color_rgb, base_alpha, max_width, blur_px, taper_pow=1.15, peak_u=0.55):
     from PIL import Image, ImageDraw, ImageFilter
 
     layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -255,12 +302,12 @@ def _stroke_silk_ribbon(size, cx, cy, rad, pts, color_rgb, base_alpha, max_width
     for i in range(n - 1):
         u = i / float(max(1, n - 2))
         env_l = math.sin(max(0.0, min(1.0, u)) * math.pi) ** taper_pow
-        bias = math.exp(-((u - peak_u) ** 2) / 0.16)
-        env = env_l * (0.42 + 0.58 * bias)
+        bias = math.exp(-((u - peak_u) ** 2) / 0.14)
+        env = env_l * (0.32 + 0.68 * bias)
         a = int(max(0, min(255, base_alpha * env)))
         if a <= 1:
             continue
-        w = max(1, int(round(max_width * (0.38 + 0.62 * env))))
+        w = max(1, int(round(max_width * (0.30 + 0.70 * env))))
         x0, y0 = cx + float(pts[i, 0]) * rad, cy + float(pts[i, 1]) * rad
         x1, y1 = cx + float(pts[i + 1, 0]) * rad, cy + float(pts[i + 1, 1]) * rad
         dr.line((x0, y0, x1, y1), fill=(int(r), int(g), int(b), a), width=w)
@@ -269,26 +316,30 @@ def _stroke_silk_ribbon(size, cx, cy, rad, pts, color_rgb, base_alpha, max_width
     return layer
 
 
-def _render_ribbon_sheet(size, cx, cy, rad, curve_a, curve_b, color_rgb, alpha_max, blur_px, steps=16):
+def _render_twisted_silk(size, cx, cy, rad, curve_a, curve_b, color_rgb, alpha_max, blur_px, steps=24, twist=0.0):
+    """Loft delicate layered optical silk threads between curve_a and curve_b with pinch-and-billow sheen."""
     from PIL import Image, ImageDraw, ImageFilter
 
     layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     dr = ImageDraw.Draw(layer)
     r, g, b = color_rgb
     n = len(curve_a)
+    line_w = max(2, int(round(size / 210.0)))
     for k in range(steps):
         f = k / float(max(1, steps - 1))
-        fade = (1.0 - f) ** 1.25
-        pts = curve_a * (1.0 - f) + curve_b * f
+        fc = f ** 1.38
+        strand_mod = 0.72 + 0.28 * math.sin(f * math.pi * 6.0 + twist)
+        fade = ((1.0 - f) ** 1.32) * strand_mod
+        pts = curve_a * (1.0 - fc) + curve_b * fc
         for i in range(n - 1):
             u = i / float(max(1, n - 2))
-            env = math.sin(u * math.pi) ** 1.05
+            env = (math.sin(u * math.pi) ** 1.08) * (0.45 + 0.55 * math.exp(-((u - 0.52) ** 2) / 0.22))
             a = int(max(0, min(255, alpha_max * fade * env)))
             if a <= 1:
                 continue
             x0, y0 = cx + float(pts[i, 0]) * rad, cy + float(pts[i, 1]) * rad
             x1, y1 = cx + float(pts[i + 1, 0]) * rad, cy + float(pts[i + 1, 1]) * rad
-            dr.line((x0, y0, x1, y1), fill=(int(r), int(g), int(b), a), width=max(3, size // 92))
+            dr.line((x0, y0, x1, y1), fill=(int(r), int(g), int(b), a), width=line_w)
     if blur_px > 0:
         layer = layer.filter(ImageFilter.GaussianBlur(radius=blur_px))
     return layer
@@ -304,114 +355,134 @@ def _add_composite(dst_arr, src_img, gain=1.0):
 
 
 def _render_sphere_rgba(size: int, state: str, frame_idx: int, total_frames: int):
-    """Render one 32-bit RGBA hollow Obsidian crystal sphere with sweeping luminous silk ribbons."""
+    """Render cinema-grade hollow smoked-obsidian glass sphere with optical silk caustic ribbons & starlight dust."""
     import numpy as np
-    from PIL import Image, ImageFilter
+    from PIL import Image, ImageDraw, ImageFilter
 
     t = (frame_idx / float(max(1, total_frames))) * math.tau
     b_wave = math.sin(t)
     c_wave = math.cos(t)
     breathe = 0.5 + 0.5 * b_wave
 
-    ss = size * 2
+    ss = size * 2  # Crisp 2x Lanczos supersampling (440px -> 220px) for fast build + sub-pixel optical sharpness
     cx = cy = ss * 0.5
-    rad = ss * 0.365
+    rad = ss * 0.345
 
     if state in ("listening", "standby"):
-        hot = (255, 248, 224)     # Incandescent Champagne White-Gold
-        bright = (255, 200, 82)   # Radiant Molten Gold
-        deep = (198, 108, 24)     # Rich Amber-Bronze Silk
-        irid = (232, 126, 68)     # Warm Rose-Copper Fold
-        glow_scale = 1.04 + 0.16 * breathe
+        hot = (255, 250, 232)     # Incandescent Ivory White-Gold Caustic
+        bright = (255, 206, 92)   # Radiant Liquid Gold
+        deep = (196, 108, 26)     # Rich Smoked Amber Silk
+        irid = (232, 128, 74)     # Subtle Rose-Copper Inner Twist
+        glow_scale = 1.06 + 0.14 * breathe
     elif state == "busy":
-        hot = (255, 246, 238)
-        bright = (238, 184, 96)   # Molten Gold
-        deep = (132, 68, 204)     # Royal Amethyst Silk
-        irid = (190, 118, 255)    # Luminous Violet Fold
-        glow_scale = 1.00 + 0.18 * breathe
+        hot = (255, 246, 242)
+        bright = (242, 188, 102)  # Molten Gold
+        deep = (134, 68, 212)     # Deep Royal Amethyst
+        irid = (196, 124, 255)    # Iridescent Violet Caustic
+        glow_scale = 1.04 + 0.16 * breathe
     else:  # speaking
-        hot = (242, 255, 238)
-        bright = (244, 208, 96)   # Champagne Gold
-        deep = (44, 168, 146)     # Luminous Emerald-Teal
-        irid = (102, 238, 194)    # Biolume Emerald Fold
-        glow_scale = 1.08 + 0.20 * breathe
+        hot = (242, 255, 242)
+        bright = (246, 212, 102)  # Champagne Gold
+        deep = (38, 168, 148)     # Deep Emerald-Teal Silk
+        irid = (104, 242, 198)    # Biolume Emerald Caustic
+        glow_scale = 1.10 + 0.18 * breathe
 
     yy, xx = np.ogrid[0:ss, 0:ss]
     nx = (xx - cx).astype(np.float32) / rad
     ny = (yy - cy).astype(np.float32) / rad
     r = np.sqrt(nx * nx + ny * ny)
+    theta = np.arctan2(ny, nx)
     silk = np.zeros((ss, ss, 4), dtype=np.float32)
 
-    d1 = 0.036 * b_wave
-    d2 = 0.028 * c_wave
+    d1 = 0.032 * b_wave
+    d2 = 0.024 * c_wave
+    tw = 0.65 * b_wave
 
-    # 1. Right/lower-right sweeping silk crescent (tangential curves hugging hollow sphere)
-    c_rim_r = _cubic_bezier((-0.26, -0.96), (0.72, -1.04 + d2 * 0.3), (1.16, 0.10 + d1 * 0.4), (0.18, 0.99))
-    c_mid_r = _cubic_bezier((-0.22, -0.94), (0.52, -0.68 + d1 * 0.8), (0.78, 0.18 - d2 * 0.7), (-0.18, 0.84))
-    c_deep_r = _cubic_bezier((-0.30, -0.90), (0.36, -0.44 + d2), (0.58, 0.34 - d1 * 0.8), (-0.34, 0.78))
-    c_bot_out = _cubic_bezier((-0.44, 0.89), (0.28, 1.05 + d1 * 0.2), (1.02, 0.62 - d2 * 0.3), (0.95, -0.18))
-    c_bot_in = _cubic_bezier((-0.36, 0.78), (0.22, 0.62 + d2 * 0.6), (0.76, 0.32 - d1 * 0.5), (0.72, -0.32))
-    c_cres_a = _cubic_bezier((0.02, -0.96), (0.92, -0.82 + d1 * 0.4), (1.12, 0.26 + d2 * 0.4), (0.28, 0.95))
-    c_cres_b = _cubic_bezier((0.08, -0.92), (0.58, -0.42 + d2 * 0.7), (0.64, 0.44 - d1 * 0.5), (-0.28, 0.82))
+    c_rim_r = _cubic_bezier((-0.24, -0.97), (0.76, -1.04 + d2 * 0.25), (1.18, 0.10 + d1 * 0.35), (0.14, 1.00), n=150)
+    c_mid_r = _cubic_bezier((-0.20, -0.94), (0.50, -0.68 + d1 * 0.7), (0.76, 0.18 - d2 * 0.65), (-0.22, 0.86), n=150)
+    c_deep_r = _cubic_bezier((-0.30, -0.90), (0.34, -0.44 + d2 * 0.85), (0.54, 0.36 - d1 * 0.7), (-0.38, 0.78), n=150)
+    c_bot_out = _cubic_bezier((-0.46, 0.88), (0.28, 1.06 + d1 * 0.2), (1.04, 0.62 - d2 * 0.28), (0.96, -0.20), n=150)
+    c_bot_in = _cubic_bezier((-0.34, 0.78), (0.22, 0.62 + d2 * 0.55), (0.78, 0.30 - d1 * 0.45), (0.72, -0.34), n=150)
+    c_cres_a = _cubic_bezier((0.02, -0.97), (0.94, -0.82 + d1 * 0.35), (1.14, 0.28 + d2 * 0.35), (0.26, 0.96), n=150)
+    c_cres_b = _cubic_bezier((0.08, -0.92), (0.56, -0.40 + d2 * 0.65), (0.62, 0.46 - d1 * 0.45), (-0.30, 0.82), n=150)
+    c_twist_a = _cubic_bezier((0.28, -0.90), (0.98, -0.34 - d1 * 0.4), (0.92, 0.58 + d2 * 0.3), (-0.08, 0.94), n=150)
+    c_twist_b = _cubic_bezier((0.12, -0.86), (0.66, -0.18 + d2 * 0.5), (0.56, 0.54 - d1 * 0.4), (-0.24, 0.86), n=150)
 
-    _add_composite(silk, _render_ribbon_sheet(ss, cx, cy, rad, c_rim_r, c_mid_r, deep, 118, ss * 0.022, steps=16), gain=glow_scale)
-    _add_composite(silk, _render_ribbon_sheet(ss, cx, cy, rad, c_cres_a, c_cres_b, bright, 128, ss * 0.024, steps=16), gain=glow_scale)
-    _add_composite(silk, _render_ribbon_sheet(ss, cx, cy, rad, c_bot_out, c_bot_in, irid, 98, ss * 0.020, steps=12), gain=glow_scale)
-    _add_composite(silk, _render_ribbon_sheet(ss, cx, cy, rad, c_mid_r, c_deep_r, deep, 58, ss * 0.026, steps=10), gain=glow_scale)
+    _add_composite(silk, _render_twisted_silk(ss, cx, cy, rad, c_rim_r, c_mid_r, deep, 108, ss * 0.015, steps=22, twist=tw), gain=glow_scale)
+    _add_composite(silk, _render_twisted_silk(ss, cx, cy, rad, c_cres_a, c_cres_b, bright, 118, ss * 0.016, steps=22, twist=-tw), gain=glow_scale)
+    _add_composite(silk, _render_twisted_silk(ss, cx, cy, rad, c_bot_out, c_bot_in, irid, 94, ss * 0.014, steps=18, twist=tw * 1.2), gain=glow_scale)
+    _add_composite(silk, _render_twisted_silk(ss, cx, cy, rad, c_twist_a, c_twist_b, bright, 78, ss * 0.011, steps=15, twist=-tw * 0.8), gain=glow_scale)
+    _add_composite(silk, _render_twisted_silk(ss, cx, cy, rad, c_mid_r, c_deep_r, deep, 56, ss * 0.020, steps=14, twist=tw), gain=glow_scale)
 
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_rim_r, bright, 240, ss * 0.036, ss * 0.015, peak_u=0.58), gain=glow_scale)
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_cres_a, bright, 225, ss * 0.028, ss * 0.012, peak_u=0.54), gain=glow_scale)
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_bot_out, bright, 210, ss * 0.024, ss * 0.010, peak_u=0.50), gain=glow_scale)
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_mid_r, irid, 155, ss * 0.018, ss * 0.010, peak_u=0.62), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_rim_r, bright, 240, ss * 0.028, ss * 0.012, peak_u=0.58), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_cres_a, bright, 220, ss * 0.022, ss * 0.009, peak_u=0.55), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_bot_out, bright, 215, ss * 0.019, ss * 0.008, peak_u=0.48), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_twist_a, irid, 175, ss * 0.014, ss * 0.007, peak_u=0.56), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_mid_r, irid, 145, ss * 0.014, ss * 0.008, peak_u=0.62), gain=glow_scale)
 
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_rim_r, hot, 255, ss * 0.014, ss * 0.0035, peak_u=0.58), gain=glow_scale)
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_bot_out, hot, 245, ss * 0.011, ss * 0.003, peak_u=0.45), gain=glow_scale)
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_cres_a, hot, 235, ss * 0.010, ss * 0.003, peak_u=0.55), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_rim_r, hot, 255, ss * 0.009, ss * 0.0022, peak_u=0.58), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_bot_out, hot, 250, ss * 0.0075, ss * 0.0018, peak_u=0.44), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_cres_a, hot, 240, ss * 0.007, ss * 0.0018, peak_u=0.55), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, c_twist_a, hot, 200, ss * 0.0055, ss * 0.0016, peak_u=0.52), gain=glow_scale)
 
-    # 2. Delicate upper-left translucent veil
-    ul_a = _cubic_bezier((-0.97, 0.24), (-1.04, -0.62 - d1 * 0.5), (-0.42, -1.04), (0.28, -0.94))
-    ul_b = _cubic_bezier((-0.88, -0.06), (-0.46, -0.32 + d2 * 0.8), (-0.12, -0.66 - d1 * 0.6), (0.14, -0.92))
-    _add_composite(silk, _render_ribbon_sheet(ss, cx, cy, rad, ul_a, ul_b, deep, 76, ss * 0.022, steps=10), gain=glow_scale)
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, ul_a, bright, 190, ss * 0.018, ss * 0.008, peak_u=0.42), gain=glow_scale)
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, ul_a, hot, 210, ss * 0.008, ss * 0.0025, peak_u=0.44), gain=glow_scale)
+    ul_a = _cubic_bezier((-0.98, 0.24), (-1.05, -0.64 - d1 * 0.45), (-0.42, -1.04), (0.30, -0.94), n=120)
+    ul_b = _cubic_bezier((-0.88, -0.06), (-0.44, -0.34 + d2 * 0.7), (-0.12, -0.66 - d1 * 0.5), (0.14, -0.92), n=120)
+    _add_composite(silk, _render_twisted_silk(ss, cx, cy, rad, ul_a, ul_b, deep, 68, ss * 0.017, steps=14, twist=tw), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, ul_a, bright, 195, ss * 0.014, ss * 0.006, peak_u=0.42), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, ul_a, hot, 225, ss * 0.0055, ss * 0.0016, peak_u=0.44), gain=glow_scale)
 
-    # 3. Bottom-left razor glass rim caustic
-    bl_arc = _cubic_bezier((-0.94, 0.34), (-0.80, 0.78), (-0.40, 0.99), (-0.06, 1.00))
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, bl_arc, bright, 225, ss * 0.022, ss * 0.010, peak_u=0.52), gain=glow_scale)
-    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, bl_arc, hot, 255, ss * 0.010, ss * 0.0025, peak_u=0.52), gain=glow_scale)
+    bl_arc = _cubic_bezier((-0.95, 0.34), (-0.80, 0.80), (-0.40, 0.99), (-0.04, 1.00), n=100)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, bl_arc, bright, 235, ss * 0.018, ss * 0.007, peak_u=0.52), gain=glow_scale)
+    _add_composite(silk, _stroke_silk_ribbon(ss, cx, cy, rad, bl_arc, hot, 255, ss * 0.007, ss * 0.0018, peak_u=0.52), gain=glow_scale)
 
-    in_sphere = np.clip((1.005 - r) / 0.016, 0.0, 1.0)[..., None]
+    # Trapped golden micro-starlight dust glints along the crescent
+    sp_layer = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+    sdr = ImageDraw.Draw(sp_layer)
+    for idx in range(18):
+        ang_s = -1.05 + idx * 0.145
+        rr_s = 0.78 + 0.17 * ((idx * 0.618) % 1.0)
+        sx = cx + math.cos(ang_s) * rr_s * rad
+        sy = cy + math.sin(ang_s) * rr_s * rad
+        tw_a = int(125 + 115 * (0.5 + 0.5 * math.sin(t + idx * 1.9)))
+        pr = max(1, int(ss * (0.0022 + 0.0016 * ((idx * 0.37) % 1.0))))
+        sdr.ellipse((sx - pr, sy - pr, sx + pr, sy + pr), fill=(hot[0], hot[1], hot[2], tw_a))
+    _add_composite(silk, sp_layer.filter(ImageFilter.GaussianBlur(radius=ss * 0.0018)), gain=0.95)
+
+    in_sphere = np.clip((1.004 - r) / 0.012, 0.0, 1.0)[..., None]
     silk_clipped = silk * in_sphere
 
     bloom_src = Image.fromarray(np.clip(silk_clipped, 0, 255).astype(np.uint8), mode="RGBA")
-    bloom_wide = bloom_src.filter(ImageFilter.GaussianBlur(radius=ss * 0.052))
-    bloom_tight = bloom_src.filter(ImageFilter.GaussianBlur(radius=ss * 0.020))
+    bloom_wide = bloom_src.filter(ImageFilter.GaussianBlur(radius=ss * 0.062))
+    bloom_mid = bloom_src.filter(ImageFilter.GaussianBlur(radius=ss * 0.025))
+    bloom_tight = bloom_src.filter(ImageFilter.GaussianBlur(radius=ss * 0.009))
 
     out = np.zeros((ss, ss, 4), dtype=np.float32)
-    _add_composite(out, bloom_wide, gain=0.88)
-    _add_composite(out, bloom_tight, gain=0.72)
+    _add_composite(out, bloom_wide, gain=0.92)
+    _add_composite(out, bloom_mid, gain=0.72)
+    _add_composite(out, bloom_tight, gain=0.48)
 
     base_rgb = np.zeros((ss, ss, 3), dtype=np.float32)
-    base_rgb[..., 0] = 2.0 + 3.0 * np.clip(r * r, 0.0, 1.0)
-    base_rgb[..., 1] = 3.0 + 4.0 * np.clip(r * r, 0.0, 1.0)
-    base_rgb[..., 2] = 7.0 + 9.0 * np.clip(r * r, 0.0, 1.0)
-    base_a = in_sphere[..., 0] * (205.0 + 42.0 * np.clip(r * r, 0.0, 1.0))
+    base_rgb[..., 0] = 1.5 + 3.0 * np.clip(r * r, 0.0, 1.0)
+    base_rgb[..., 1] = 2.0 + 4.0 * np.clip(r * r, 0.0, 1.0)
+    base_rgb[..., 2] = 6.0 + 8.0 * np.clip(r * r, 0.0, 1.0)
+    base_a = in_sphere[..., 0] * (168.0 + 72.0 * np.clip(r ** 2.2, 0.0, 1.0))
 
     ba = (base_a / 255.0)[..., None]
     out[..., :3] = out[..., :3] * (1.0 - ba * 0.72) + base_rgb * ba
     out[..., 3:4] = np.maximum(out[..., 3:4], base_a[..., None])
 
-    rim_line = np.exp(-((r - 0.992) ** 2) / (0.009 ** 2)) * 0.30
+    fresnel_bias = 0.22 + 0.78 * np.clip(0.55 + 0.45 * np.cos(theta - 0.15), 0.0, 1.0)
+    rim_line = np.exp(-((r - 0.994) ** 2) / (0.0065 ** 2)) * 0.34 * fresnel_bias
     out[..., 0] += rim_line * bright[0]
     out[..., 1] += rim_line * bright[1]
     out[..., 2] += rim_line * bright[2]
-    out[..., 3] = np.maximum(out[..., 3], rim_line * 200.0)
+    out[..., 3] = np.maximum(out[..., 3], rim_line * 210.0)
 
     out[..., :3] += silk_clipped[..., :3]
     out[..., 3] = np.maximum(out[..., 3], silk_clipped[..., 3])
-    out[..., :3] = 255.0 * (1.0 - np.exp(-np.maximum(0.0, out[..., :3]) / 170.0))
+    out[..., :3] = 255.0 * (1.0 - np.exp(-np.maximum(0.0, out[..., :3]) / 168.0))
 
-    edge_fade = np.clip((1.36 - r) / 0.16, 0.0, 1.0)
+    edge_fade = np.clip((1.42 - r) / 0.18, 0.0, 1.0)
     out[..., 3] *= edge_fade
     return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGBA").resize((size, size), Image.Resampling.LANCZOS)
 
@@ -442,7 +513,7 @@ def _build_orb_sprite_bank(size: int = 196) -> dict[str, list[bytes]]:
         pass
 
     bank = {}
-    n_frames = 18
+    n_frames = 16
     for st_name in ("listening", "busy", "speaking"):
         frames = []
         for i in range(n_frames):
@@ -538,15 +609,17 @@ class WNDCLASSEXW(ctypes.Structure):
 class RoyaltyOrbHUD:
     """Hidden-by-default offline 'Arise'/'Fall' hollow silk-ribbon Obsidian-Gold Core HUD."""
 
-    ORB_SIZE = 196
+    ORB_SIZE = 220
 
     def __init__(self):
         self.events: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
         self.speaking_ev = threading.Event()
         self.active_mode = False
-        self.passive_arise = True   # 100% LOCAL offline Vosk listener (zero cloud calls while hidden!)
-        self.orb_visible = False    # Hidden silently in background until 'Arise' is spoken
+        self.shadow_mode = False     # Ghostly 16% opacity + Win32 click-through ("work in the shadows")
+        self.invisible_mode = False  # 0% opacity active ghost ("go invisible") — still listens & executes!
+        self.passive_arise = True    # 100% LOCAL offline Vosk listener (zero cloud calls while hidden!)
+        self.orb_visible = False     # Hidden silently in background until 'Arise' is spoken
         self.orb_state = "listening"
         self.frame_idx = 0
         self.tick_acc = 0
@@ -593,6 +666,7 @@ class RoyaltyOrbHUD:
             activebackground="#1A2033", activeforeground="#FFD87D", bd=0,
         )
         self.menu.add_command(label="Open Main ROYALTY Interface", command=self._open_main_ui)
+        self.menu.add_command(label="Work in the Shadows (Transparent)", command=lambda: self.events.put(("shadow_now", "")))
         self.menu.add_command(label="Toggle Offline 'Arise'/'Fall' Mic", command=self._toggle_passive)
         self.menu.add_separator()
         self.menu.add_command(label="Fall (Stop & Hide)", command=lambda: self.events.put(("fall_now", "")))
@@ -639,6 +713,10 @@ class RoyaltyOrbHUD:
         user32.ShowWindow.restype = ctypes.c_int
         user32.DestroyWindow.argtypes = [ctypes.c_void_p]
         user32.DestroyWindow.restype = ctypes.c_int
+        user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
         user32.UpdateLayeredWindow.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(POINT), ctypes.POINTER(SIZE),
             ctypes.c_void_p, ctypes.POINTER(POINT), ctypes.c_uint32,
@@ -806,8 +884,51 @@ class RoyaltyOrbHUD:
             oy = int(self.orb_y) + self.ORB_SIZE + 2
         self.pill_win.geometry(f"+{ox}+{oy}")
 
+    def _set_click_through(self, enabled: bool):
+        """Toggle Win32 WS_EX_TRANSPARENT so clicks pass cleanly through the Core in Shadow Mode."""
+        if not self._hwnd:
+            return
+        try:
+            GWL_EXSTYLE = -20
+            WS_EX_TRANSPARENT = 0x00000020
+            u32 = ctypes.windll.user32
+            style = u32.GetWindowLongPtrW(self._hwnd, GWL_EXSTYLE)
+            new_style = (style | WS_EX_TRANSPARENT) if enabled else (style & ~WS_EX_TRANSPARENT)
+            if new_style != style:
+                u32.SetWindowLongPtrW(self._hwnd, GWL_EXSTYLE, new_style)
+        except Exception:
+            pass
+
+    def _enter_shadow_mode(self, invisible: bool = False):
+        """Become ghostly translucent (16%) or invisible (0%) & click-through while continuing ALL work."""
+        self.shadow_mode = True
+        self.invisible_mode = bool(invisible)
+        if not self.active_mode:
+            self.active_mode = True
+            self.orb_state = "listening"
+            self.frame_idx = 0
+        self.active_until = time.monotonic() + 180.0
+        self._caption_hide_at = 0.0
+        self.pill_win.withdraw()
+        self._set_click_through(True)
+        if invisible:
+            self._target_alpha = 0
+        else:
+            self._show_core_window()
+            self._target_alpha = 42  # ~16.5% ghostly obsidian-gold shadow silhouette
+
+    def _exit_shadow_mode(self):
+        """Return from the shadows to full crisp 100% interactive Core."""
+        self.shadow_mode = False
+        self.invisible_mode = False
+        self._set_click_through(False)
+        if self.active_mode:
+            self._show_core_window()
+            self._target_alpha = 255
+            self._show_caption("Back from the shadows — Listening...", 2.5)
+
     def _show_caption(self, text: str, duration_s: float = 3.0):
-        if not text or not self.active_mode:
+        if not text or not self.active_mode or self.shadow_mode:
             self.pill_win.withdraw()
             return
         self._pill_lbl.config(text=text[:94])
@@ -836,7 +957,10 @@ class RoyaltyOrbHUD:
         """Immediately stop speech, cancel in-flight command, fade out, and disappear."""
         self._turn_id += 1
         self.active_mode = False
+        self.shadow_mode = False
+        self.invisible_mode = False
         self.speaking_ev.clear()
+        self._set_click_through(False)
         self._target_alpha = 0
         self._caption_hide_at = 0.0
         self.pill_win.withdraw()
@@ -850,7 +974,7 @@ class RoyaltyOrbHUD:
 
     def _show_core_window(self):
         self.orb_visible = True
-        self._target_alpha = 255
+        self._target_alpha = 0 if self.invisible_mode else (42 if self.shadow_mode else 255)
         if self._hwnd:
             ctypes.windll.user32.ShowWindow(self._hwnd, 8)  # SW_SHOWNA (never steals keyboard focus!)
             ctypes.windll.user32.SetWindowPos(self._hwnd, self._topmost_hwnd, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
@@ -913,6 +1037,12 @@ class RoyaltyOrbHUD:
                         pass
                 elif msg in ("WAKE", "SHOW"):
                     self.events.put(("wake_now", ""))
+                elif msg == "SHADOW":
+                    self.events.put(("shadow_now", ""))
+                elif msg == "INVISIBLE":
+                    self.events.put(("invisible_now", ""))
+                elif msg == "REVEAL":
+                    self.events.put(("reveal_now", ""))
                 elif msg in ("FALL", "HIDE"):
                     self.events.put(("fall_now", ""))
                 elif msg == "TOGGLE_SHOW":
@@ -945,12 +1075,12 @@ class RoyaltyOrbHUD:
                 time.sleep(0.28)  # reverb guard before re-opening command VAD
             self.speaking_ev.clear()
             if turn_id == self._turn_id and self.active_mode and not self.stop_event.is_set():
-                self.active_until = time.monotonic() + 28.0
+                self.active_until = time.monotonic() + (180.0 if self.shadow_mode else 35.0)
                 self.events.put(("state", "listening"))
                 self.events.put(("caption", ("Listening... (say 'Fall' to hide)", 0.0)))
 
     def _execute_command_async(self, cmd_text: str, turn_id: int):
-        """Run spoken command cleanly on worker thread so 'Fall' can interrupt ANY stage instantly."""
+        """Run spoken command cleanly on worker thread so 'Fall' or 'Shadows' interrupts ANY stage."""
         if turn_id != self._turn_id or not self.active_mode or self.stop_event.is_set():
             return
         clean = (cmd_text or "").strip()
@@ -962,6 +1092,27 @@ class RoyaltyOrbHUD:
         if parse_fall_phrase(clean):
             self.events.put(("fall_now", "chime"))
             return
+        sh_hit, sh_rest = parse_shadow_enter_phrase(clean)
+        if sh_hit:
+            self.events.put(("shadow_now", ""))
+            if not sh_rest:
+                self._speak_with_turn("Working in the shadows.", turn_id)
+                return
+            clean = sh_rest
+        inv_hit, inv_rest = parse_invisible_phrase(clean)
+        if inv_hit:
+            self.events.put(("invisible_now", ""))
+            if not inv_rest:
+                self._speak_with_turn("Going invisible. Still here.", turn_id)
+                return
+            clean = inv_rest
+        ex_hit, ex_rest = parse_shadow_exit_phrase(clean)
+        if ex_hit:
+            self.events.put(("reveal_now", ""))
+            if not ex_rest:
+                self._speak_with_turn("I am visible again.", turn_id)
+                return
+            clean = ex_rest
         aw, stripped = parse_wake_phrase(clean)
         if aw and stripped:
             clean = stripped
@@ -1105,6 +1256,15 @@ class RoyaltyOrbHUD:
                                 quiet = 0
                                 self.events.put(("fall_now", "chime"))
                                 continue
+                            elif kw == "shadow":
+                                self.events.put(("shadow_now", ""))
+                                continue
+                            elif kw == "invisible":
+                                self.events.put(("invisible_now", ""))
+                                continue
+                            elif kw == "reveal" and self.active_mode:
+                                self.events.put(("reveal_now", ""))
+                                continue
 
                         # 2. Only run command VAD & Groq Whisper when AWAKE and NOT speaking!
                         if not self.active_mode or self.speaking_ev.is_set():
@@ -1235,6 +1395,12 @@ class RoyaltyOrbHUD:
                     self._show_caption("Listening... (say 'Fall' to hide)", 0.0)
             elif ev == "fall_now":
                 self._trigger_fall(play_sound=(val == "chime"))
+            elif ev == "shadow_now":
+                self._enter_shadow_mode(invisible=False)
+            elif ev == "invisible_now":
+                self._enter_shadow_mode(invisible=True)
+            elif ev == "reveal_now":
+                self._exit_shadow_mode()
             elif ev == "standby":
                 self._trigger_fall(play_sound=False)
             elif ev == "state":
@@ -1265,15 +1431,19 @@ class RoyaltyOrbHUD:
             self._caption_hide_at = 0.0
             self.pill_win.withdraw()
 
-        # Silky fade-in / fade-out animation + subtle living silk ribbon shimmer when visible
+        # Silky fade-in / fade-out / Shadow-mode dissolve animation
         if self.orb_visible or self._alpha != self._target_alpha:
             if self._alpha < self._target_alpha:
-                self._alpha = min(self._target_alpha, self._alpha + 42)  # ~200ms silky fade-in
+                self._alpha = min(self._target_alpha, self._alpha + 42)
             elif self._alpha > self._target_alpha:
-                self._alpha = max(self._target_alpha, self._alpha - 48)  # ~175ms dissolve on 'Fall'
+                step = 30 if self.shadow_mode and not self.invisible_mode else 48
+                self._alpha = max(self._target_alpha, self._alpha - step)
 
-            if self._alpha <= 0 and self._target_alpha == 0:
+            if self._alpha <= 0 and self._target_alpha == 0 and not self.invisible_mode:
                 self._hide_core_window_now()
+            elif self._alpha <= 0 and self._target_alpha == 0 and self.invisible_mode:
+                if self._hwnd:
+                    ctypes.windll.user32.ShowWindow(self._hwnd, 0)
             else:
                 self.tick_acc += 1
                 stride = 2 if self.orb_state == "listening" else 1
@@ -1311,6 +1481,14 @@ if __name__ == "__main__":
         assert parse_fall_phrase("go to sleep") is True
         assert parse_fall_phrase("disappear") is True
         assert parse_fall_phrase("check my emails") is False
+        assert parse_shadow_enter_phrase("work in the shadows") == (True, "")
+        assert parse_shadow_enter_phrase("work in the shadows and check my mail") == (True, "check my mail")
+        assert parse_shadow_enter_phrase("go transparent") == (True, "")
+        assert parse_invisible_phrase("go invisible") == (True, "")
+        assert parse_shadow_exit_phrase("show yourself") == (True, "")
+        assert parse_shadow_exit_phrase("step out of the shadows") == (True, "")
+        assert _vosk_extract_keyword('{"text":"work in the shadows","result":[{"word":"work","conf":0.9},{"word":"in","conf":0.9},{"word":"the","conf":0.9},{"word":"shadows","conf":0.9}]}') == ("shadow", 0.9)
+        assert _vosk_extract_keyword('{"text":"show yourself","result":[{"word":"show","conf":0.9},{"word":"yourself","conf":0.9}]}') == ("reveal", 0.9)
         assert parse_open_ui_phrase("open main interface") is True
         assert parse_open_ui_phrase("open royalty") is True
         assert parse_open_ui_phrase("open youtube") is False

@@ -455,6 +455,8 @@ def run_service():
 
     menu = pystray.Menu(
         pystray.MenuItem('Wake ROYALTY ("Arise")', lambda icon, item: trigger_wake_listen(), default=True),
+        pystray.MenuItem("Work in the Shadows (Transparent)", lambda icon, item: wake_hud.notify_orb_signal("SHADOW")),
+        pystray.MenuItem("Reveal Core (Full Opacity)", lambda icon, item: wake_hud.notify_orb_signal("REVEAL")),
         pystray.MenuItem('Fall / Hide ("Fall")', lambda icon, item: wake_hud.notify_orb_signal("FALL")),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Open Main ROYALTY Interface", lambda icon, item: open_royalty_window(fullscreen=True)),
