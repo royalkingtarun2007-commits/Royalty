@@ -1,17 +1,13 @@
 """
-royalty_service.py — Silent Background Listener, Key-Sequence Trigger & Fullscreen Launcher for ROYALTY.
+royalty_service.py — Silent Background Voice Core Host & Tray Service for ROYALTY.
 
 Capabilities:
   - Runs the local FastAPI / uvicorn server (127.0.0.1:8000) silently in the background.
-  - Sits invisible in the Windows System Tray (no window pops up on boot).
-  - Watches for the secret typed sequence "qwertyuiop" anywhere on Windows (ephemeral
-    in-RAM rolling buffer, never logs or stores keys) as well as Ctrl+Alt+Space / Ctrl+Shift+R.
-  - Shows the floating Wake HUD ("SAY 'ARISE'") when "qwertyuiop" is typed.
-  - Opens ROYALTY directly in FULL SCREEN once "Arise" is heard, executes any spoken
-    command via POST /api/wake_command, and speaks the response aloud.
+  - Sits invisible in the Windows System Tray while the offline Vosk 'Arise'/'Fall' Core listens locally.
+  - Say "Arise" to wake the floating Obsidian & Molten Gold Silk-Ribbon Sphere; say "Fall" to stop & hide.
+  - Backup hotkeys Ctrl+Alt+Space / Ctrl+Shift+R available if the microphone is muted or unplugged.
 """
 
-from collections import deque
 import ctypes
 from ctypes import wintypes
 import json
@@ -58,84 +54,26 @@ import web_app
 
 PORT = int(os.environ.get("ROYALTY_PORT", "8000"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
-SECRET_TRIGGER = "qwertyuiop"
 
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
-WM_KEYDOWN = 0x0100
-WM_SYSKEYDOWN = 0x0104
 WM_QUIT = 0x0012
-WH_KEYBOARD_LL = 13
-LLKHF_INJECTED = 0x10
 
-VK_SHIFT = 0x10
-VK_CONTROL = 0x11
-VK_MENU = 0x12
 VK_SPACE = 0x20
 VK_R = 0x52
-VK_LWIN = 0x5B
-VK_RWIN = 0x5C
 VK_F11 = 0x7A
 SM_CXSCREEN = 0
 SM_CYSCREEN = 1
 
-HOTKEY_PRIMARY_ID = 1  # Ctrl + Alt + Space
-HOTKEY_ALT_ID = 2      # Ctrl + Shift + R
+HOTKEY_PRIMARY_ID = 1  # Ctrl + Alt + Space (backup if mic muted)
+HOTKEY_ALT_ID = 2      # Ctrl + Shift + R (backup if mic muted)
 
 _listen_lock = threading.Lock()
 _hotkey_thread_id = None
 _tray_icon = None
-_hook_proc_ref = None
-_hook_handle = None
-
-LRESULT = ctypes.c_ssize_t
-
-
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("vkCode", wintypes.DWORD),
-        ("scanCode", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.c_size_t),
-    ]
-
-
-class KeySequenceMatcher:
-    """Ephemeral in-memory rolling buffer detecting a secret typed passphrase without logging keys."""
-
-    def __init__(self, target: str = SECRET_TRIGGER, idle_reset_sec: float = 3.5):
-        self.target = target.lower()
-        self.idle_reset_sec = idle_reset_sec
-        self._buf: deque[str] = deque(maxlen=len(self.target))
-        self._last_ts: float = 0.0
-
-    def reset(self):
-        self._buf.clear()
-
-    def feed(self, ch: str, now: float | None = None) -> bool:
-        ts = time.monotonic() if now is None else now
-        if self._last_ts and (ts - self._last_ts) > self.idle_reset_sec:
-            self._buf.clear()
-        self._last_ts = ts
-
-        if not ch or len(ch) != 1 or not ch.isalpha():
-            if ch in (" ", "\t", "\n", "\r") or (ch and not ch.isalnum()):
-                return False
-            self._buf.clear()
-            return False
-
-        self._buf.append(ch.lower())
-        if len(self._buf) == len(self.target) and "".join(self._buf) == self.target:
-            self._buf.clear()
-            return True
-        return False
-
-
-_sequence_matcher = KeySequenceMatcher(SECRET_TRIGGER)
 
 
 def create_tray_icon_image(size: int = 64) -> Image.Image:
@@ -422,18 +360,18 @@ def _svc_udp_listener():
 
 
 def handle_wake_session():
-    """Activated by 'qwertyuiop' or hotkey: wake the floating Core instantly WITHOUT opening main UI."""
+    """Wake the floating silk-ribbon Core (backup hotkey / tray) WITHOUT opening main UI."""
     if not _listen_lock.acquire(blocking=False):
         return
     try:
-        _set_tray_tooltip("ROYALTY — Core Live (main UI opens only on command)")
+        _set_tray_tooltip("ROYALTY — Active | Say 'Fall' to stop & hide")
         if not _is_port_open(PORT):
             threading.Thread(target=_ensure_server_running, daemon=True).start()
         if not wake_hud.ping_orb_alive(timeout=0.25):
             _ensure_orb_running(wait_sec=4.5)
         wake_hud.notify_orb_signal("WAKE")
     finally:
-        _set_tray_tooltip("ROYALTY — Core Live | Say 'Arise' or type 'qwertyuiop'")
+        _set_tray_tooltip("ROYALTY — Say 'Arise' to wake, 'Fall' to hide")
         _listen_lock.release()
 
 
@@ -442,50 +380,11 @@ def trigger_wake_listen():
 
 
 def _hotkey_loop():
-    """Dedicated Win32 message loop for global 'qwertyuiop' hook and backup hotkeys."""
-    global _hotkey_thread_id, _hook_proc_ref, _hook_handle
+    """Lightweight backup hotkeys (Ctrl+Alt+Space / Ctrl+Shift+R) — NO global keyboard keylogger/hook."""
+    global _hotkey_thread_id
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
     _hotkey_thread_id = kernel32.GetCurrentThreadId()
-    WM_WAKE_TRIGGER = 0x8001  # WM_APP + 1
-
-    # Proper 64-bit pointer signatures for Windows hooks
-    HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
-    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
-    user32.SetWindowsHookExW.restype = wintypes.HHOOK
-    user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
-    user32.CallNextHookEx.restype = LRESULT
-    user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
-    user32.UnhookWindowsHookEx.restype = wintypes.BOOL
-    user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.PostThreadMessageW.restype = wintypes.BOOL
-    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-    kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
-
-    def _low_level_kb(nCode, wParam, lParam):
-        if nCode >= 0 and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-            kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-            if not (kb.flags & LLKHF_INJECTED):
-                vk = kb.vkCode
-                if 0x41 <= vk <= 0x5A:
-                    ctrl_down = (user32.GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0
-                    alt_down = (user32.GetAsyncKeyState(VK_MENU) & 0x8000) != 0
-                    win_down = ((user32.GetAsyncKeyState(VK_LWIN) | user32.GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0
-                    if ctrl_down or alt_down or win_down:
-                        _sequence_matcher.reset()
-                    elif _sequence_matcher.feed(chr(vk)):
-                        # Post asynchronously back to message loop (<2us in hook) so Windows never times out the LL hook
-                        user32.PostThreadMessageW(_hotkey_thread_id, WM_WAKE_TRIGGER, 0, 0)
-                elif vk not in (VK_SHIFT, 0xA0, 0xA1, 0x14):  # Ignore Shift & CapsLock transitions
-                    _sequence_matcher.reset()
-        return user32.CallNextHookEx(_hook_handle, nCode, wParam, lParam)
-
-    _hook_proc_ref = HOOKPROC(_low_level_kb)
-    h_mod = kernel32.GetModuleHandleW(None)
-    _hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, _hook_proc_ref, h_mod, 0)
-    if not _hook_handle:
-        _hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, _hook_proc_ref, None, 0)
-    print(f"[ROYALTY] Keyboard hook armed (handle={bool(_hook_handle)})", flush=True)
 
     hk1 = user32.RegisterHotKey(None, HOTKEY_PRIMARY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE)
     hk2 = user32.RegisterHotKey(None, HOTKEY_ALT_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_R)
@@ -494,15 +393,10 @@ def _hotkey_loop():
     msg = wintypes.MSG()
     try:
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            if msg.message == WM_WAKE_TRIGGER or (
-                msg.message == WM_HOTKEY and msg.wParam in (HOTKEY_PRIMARY_ID, HOTKEY_ALT_ID)
-            ):
-                print("[ROYALTY] Wake trigger received -> launching HUD", flush=True)
+            if msg.message == WM_HOTKEY and msg.wParam in (HOTKEY_PRIMARY_ID, HOTKEY_ALT_ID):
+                print("[ROYALTY] Backup hotkey wake received", flush=True)
                 trigger_wake_listen()
     finally:
-        if _hook_handle:
-            user32.UnhookWindowsHookEx(_hook_handle)
-            _hook_handle = None
         user32.UnregisterHotKey(None, HOTKEY_PRIMARY_ID)
         user32.UnregisterHotKey(None, HOTKEY_ALT_ID)
 
@@ -560,9 +454,8 @@ def run_service():
     threading.Thread(target=_orb_watchdog_loop, daemon=True, name="RoyaltyOrbWatchdog").start()
 
     menu = pystray.Menu(
-        pystray.MenuItem('Activate Floating Orb ("Arise")', lambda icon, item: trigger_wake_listen(), default=True),
-        pystray.MenuItem("Show Floating Orb", lambda icon, item: (wake_hud.notify_orb_signal("SHOW") or _ensure_orb_running())),
-        pystray.MenuItem("Hide Floating Orb", lambda icon, item: wake_hud.notify_orb_signal("HIDE")),
+        pystray.MenuItem('Wake ROYALTY ("Arise")', lambda icon, item: trigger_wake_listen(), default=True),
+        pystray.MenuItem('Fall / Hide ("Fall")', lambda icon, item: wake_hud.notify_orb_signal("FALL")),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Open Main ROYALTY Interface", lambda icon, item: open_royalty_window(fullscreen=True)),
         pystray.MenuItem("Open 127.0.0.1:8000 in Browser", lambda icon, item: webbrowser.open(BASE_URL)),
@@ -584,7 +477,7 @@ def run_service():
     _tray_icon = pystray.Icon(
         "ROYALTY",
         create_tray_icon_image(64),
-        "ROYALTY — Floating Orb Live | Say 'Arise' or 'qwertyuiop'",
+        "ROYALTY — Say 'Arise' to wake, 'Fall' to hide",
         menu=menu,
     )
     _tray_icon.run()

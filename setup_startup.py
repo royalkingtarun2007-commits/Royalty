@@ -80,7 +80,7 @@ def _create_shortcut(target_exe: str, arguments: str, shortcut_path: str, work_d
         sc.TargetPath = target_exe
         sc.Arguments = arguments
         sc.WorkingDirectory = work_dir
-        sc.Description = "ROYALTY Silent Background Watcher (Type qwertyuiop -> say Arise)"
+        sc.Description = "ROYALTY Background Voice Core (Say 'Arise' to wake, 'Fall' to hide)"
         sc.Save()
         return
     except Exception:

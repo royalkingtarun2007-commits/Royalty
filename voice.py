@@ -556,15 +556,93 @@ def _prosody_segments(text: str, voice_name: str = EDGE_VOICE, base_rate: str = 
 
 
 # ---------------- TTS playback ----------------
+_STOP_SPEAK_EVENT = threading.Event()
+_SPEAK_GEN_LOCK = threading.Lock()
+_SPEAK_GEN = 0
+_ACTIVE_OFFLINE_ENGINE = None
+
+
+def stop_speaking():
+    """Immediately interrupt any ongoing Edge TTS or offline speech playback (<25ms)."""
+    global _SPEAK_GEN
+    _STOP_SPEAK_EVENT.set()
+    with _SPEAK_GEN_LOCK:
+        _SPEAK_GEN += 1
+    try:
+        import pygame
+        if pygame.mixer.get_init():
+            pygame.mixer.music.stop()
+            pygame.mixer.music.unload()
+    except Exception:
+        pass
+    eng = _ACTIVE_OFFLINE_ENGINE
+    if eng is not None:
+        try:
+            eng.stop()
+        except Exception:
+            pass
+
+
+def _play_mp3_bytes(data: bytes, gen: int | None = None):
+    """Play MP3 bytes straight from RAM via pygame with 15ms stop_speaking() interruption."""
+    if not data or _STOP_SPEAK_EVENT.is_set():
+        return
+    if gen is not None and gen != _SPEAK_GEN:
+        return
+    import pygame
+
+    if not pygame.mixer.get_init():
+        pygame.mixer.init()
+    tmp_fallback = None
+    try:
+        try:
+            pygame.mixer.music.load(io.BytesIO(data), "mp3")
+        except Exception:
+            tmp_fallback = os.path.join(HERE, f"voice_tmp_mem_{os.getpid()}_{time.monotonic_ns()}.mp3")
+            with open(tmp_fallback, "wb") as f:
+                f.write(data)
+            pygame.mixer.music.load(tmp_fallback)
+        if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+            try:
+                pygame.mixer.music.unload()
+            except Exception:
+                pass
+            return
+        pygame.mixer.music.play()
+        while pygame.mixer.music.get_busy():
+            if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+                pygame.mixer.music.stop()
+                break
+            time.sleep(0.015)
+        try:
+            pygame.mixer.music.unload()
+        except Exception:
+            pass
+    finally:
+        if tmp_fallback and os.path.exists(tmp_fallback):
+            try:
+                os.remove(tmp_fallback)
+            except OSError:
+                pass
+
+
 def _play_audio(path):
+    if _STOP_SPEAK_EVENT.is_set():
+        return
     import pygame
     if not pygame.mixer.get_init():
         pygame.mixer.init()
     pygame.mixer.music.load(path)
     pygame.mixer.music.play()
     while pygame.mixer.music.get_busy():
-        time.sleep(0.03)
-    pygame.mixer.music.unload()
+        if _STOP_SPEAK_EVENT.is_set():
+            pygame.mixer.music.stop()
+            break
+        time.sleep(0.015)
+    try:
+        pygame.mixer.music.unload()
+    except Exception:
+        pass
 
 
 async def _synth_edge_segment(chunk: str, voice_name: str, rate: str, pitch: str | None, connector=None) -> bytes:
@@ -708,64 +786,100 @@ def warmup_connections():
         pass
 
 
-def _speak_edge(text):
-    segs = _prosody_segments(text, EDGE_VOICE, EDGE_RATE)
-    ready = queue.Queue()
+def _chunk_speech_smooth(text: str, target_chars: int = 360) -> list[str]:
+    """Keep short replies as ONE seamless stream; split long replies cleanly at sentence bounds."""
+    if len(text) <= target_chars:
+        return [text]
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    if not sents:
+        return [text]
+    chunks: list[str] = []
+    cur = ""
+    for s in sents:
+        cand = f"{cur} {s}".strip() if cur else s
+        if cur and len(cand) > target_chars:
+            chunks.append(cur)
+            cur = s
+        else:
+            cur = cand
+    if cur:
+        chunks.append(cur)
+    return chunks
 
-    async def synth_all():
-        for i, (chunk, rate, pitch) in enumerate(segs):
-            path = os.path.join(HERE, f"voice_tmp_out_{i}.mp3")
-            try:
-                data = await _synth_edge_segment(chunk, EDGE_VOICE, rate, pitch)
-            except Exception:
-                data = await _synth_edge_segment(chunk, EDGE_VOICE, EDGE_RATE, None)
-            with open(path, "wb") as f:
-                f.write(data)
-            ready.put(path)
 
-    def worker():
+def _speak_edge(text, gen: int | None = None):
+    """Synthesize smoothly via warm persistent Edge connector into RAM (zero sentence gaps/stumbles)."""
+    chunks = _chunk_speech_smooth(text, target_chars=380)
+    if len(chunks) == 1:
+        if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+            return
+        data = synthesize_edge_sync(chunks[0], EDGE_VOICE, EDGE_RATE)
+        if not data:
+            raise RuntimeError("Empty Edge TTS audio")
+        _play_mp3_bytes(data, gen=gen)
+        return
+
+    ready: queue.Queue = queue.Queue()
+
+    def _prefetch():
         try:
-            asyncio.run(synth_all())
+            for ch in chunks:
+                if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+                    break
+                data = synthesize_edge_sync(ch, EDGE_VOICE, EDGE_RATE)
+                if not data:
+                    raise RuntimeError("Empty Edge TTS chunk")
+                ready.put(data)
         except Exception as e:
             ready.put(e)
-            return
-        ready.put(None)
+        finally:
+            ready.put(None)
 
-    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=_prefetch, daemon=True, name="royalty-tts-prefetch").start()
     while True:
         item = ready.get()
         if item is None:
             return
         if isinstance(item, Exception):
             raise item
-        try:
-            _play_audio(item)
-        finally:
-            if os.path.exists(item):
-                try:
-                    os.remove(item)
-                except OSError:
-                    pass
+        if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+            return
+        _play_mp3_bytes(item, gen=gen)
 
 
-def _speak_offline(text):
+def _speak_offline(text, gen: int | None = None):
+    global _ACTIVE_OFFLINE_ENGINE
     import pyttsx3
+    if _STOP_SPEAK_EVENT.is_set() or (gen is not None and gen != _SPEAK_GEN):
+        return
     engine = pyttsx3.init()
-    rate = engine.getProperty("rate") or 200
-    engine.setProperty("rate", min(210, int(rate * 1.02)))
-    engine.say(text)
-    engine.runAndWait()
+    _ACTIVE_OFFLINE_ENGINE = engine
+    try:
+        rate = engine.getProperty("rate") or 200
+        engine.setProperty("rate", min(210, int(rate * 1.02)))
+        engine.say(text)
+        engine.runAndWait()
+    finally:
+        if _ACTIVE_OFFLINE_ENGINE is engine:
+            _ACTIVE_OFFLINE_ENGINE = None
 
 
 def speak(text, smart_rewrite=False):
-    """Speak exact text aloud with emotional prosody: Edge TTS first, offline Windows voice fallback."""
+    """Speak exact text aloud smoothly & interruptibly: warm Edge TTS -> offline Windows fallback."""
+    global _SPEAK_GEN
     spoken = speakable(text, smart_rewrite=smart_rewrite)
     if not spoken:
         return None
+    with _SPEAK_GEN_LOCK:
+        _SPEAK_GEN += 1
+        my_gen = _SPEAK_GEN
+        _STOP_SPEAK_EVENT.clear()
     for name, fn in (("edge", _speak_edge), ("offline-windows", _speak_offline)):
+        if _STOP_SPEAK_EVENT.is_set() or my_gen != _SPEAK_GEN:
+            return "stopped"
         try:
-            fn(spoken)
-            return name
+            fn(spoken, gen=my_gen)
+            return "stopped" if (_STOP_SPEAK_EVENT.is_set() or my_gen != _SPEAK_GEN) else name
         except Exception:
             continue
     return None
